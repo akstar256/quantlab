@@ -156,7 +156,15 @@ public actor CompressionExportWorker {
                     if runAOTCompile {
                         try Task.checkCancellation()
                         continuation.yield(.stageChanged(.compiling, progress: 0.88))
-                        continuation.yield(.logLine("Running xcrun coreai-build compile \(descriptor.aimodelPath) --platform \(platformArg)"))
+                        let bundleDir = URL(fileURLWithPath: descriptor.aimodelPath).deletingLastPathComponent().path
+                        let hostArch = recipe.targetPlatform == .macOS ? AssetDiscoveryService.detectHostCoreAIArchitecture() : nil
+                        let compileArgs = AssetDiscoveryService.buildCoreAIBuildCompileArguments(
+                            aimodelPath: descriptor.aimodelPath,
+                            platform: recipe.targetPlatform,
+                            outputDirectory: bundleDir,
+                            hostArchitecture: hostArch
+                        )
+                        continuation.yield(.logLine("Running xcrun \(compileArgs.joined(separator: " "))"))
                         let compileOut = try await AssetDiscoveryService.shared.runCoreAIBuildCompile(
                             aimodelPath: descriptor.aimodelPath,
                             platform: recipe.targetPlatform

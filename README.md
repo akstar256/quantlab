@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="App/Assets.xcassets/AppIcon.appiconset/Icon.png" alt="QuantLab App Icon" width="96" height="96" />
+<img src="docs/app-icon.png" alt="QuantLab App Icon" width="96" height="96" />
 
 # QuantLab
 
@@ -11,7 +11,7 @@ Built for **macOS 27** with **Swift 6**, **SwiftUI**, **Metal**, **Core AI**, **
 [![Platform](https://img.shields.io/badge/platform-macOS%2027.0%2B%20(Apple%20Silicon)-15171A?style=flat-square)](https://developer.apple.com/documentation/coreai)
 [![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square)](https://www.swift.org/)
 [![CoreAI](https://img.shields.io/badge/Apple-Core%20AI%20%2B%20Metal-38A3A5?style=flat-square)](https://github.com/apple/coreai-models)
-[![Tests](https://img.shields.io/badge/Tests-32%20Passing%20(7%20Suites)-22C55E?style=flat-square)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-34%20Passing%20(7%20Suites)-22C55E?style=flat-square)](#running-tests)
 
 </div>
 
@@ -174,7 +174,7 @@ Only the local Swift package path in `New Project.xcodeproj/project.xcproj` (`"p
 
 ## Running Tests
 
-The `QuantLabTests` target contains **32 tests across 7 suites** covering quantization math, YAML export validation across recipe combinations, `.quantlab` package persistence & undo, weight inspection, `coreai-build` asset discovery, dual-model KL logit diffing, Apple `Evaluations` grading, App Intents, and onboarding layout/state bounds.
+The `QuantLabTests` target contains **34 tests across 7 suites** covering quantization math, YAML export validation across recipe combinations, `.quantlab` package persistence & undo, weight inspection, `coreai-build` asset discovery, dual-model KL logit diffing, Apple `Evaluations` grading, App Intents, and onboarding layout/state bounds.
 
 Run the full macOS test suite in Xcode (**Cmd + U**) or from Terminal:
 
@@ -204,7 +204,7 @@ App/
 ├── QuantLabUI/                   # Main workspace views (Sidebar, Cockpit, Layer Inspector, Logit Diff Arena, Pareto & Evals)
 ├── QuantLabOnboarding/           # 4-stage 120fps Metal onboarding views, shader wrappers & environment probe
 └── QuantLabIntents/              # App Intents & Shortcuts integration
-QuantLabTests/                    # 32 Swift Testing cases across 7 test suites
+QuantLabTests/                    # 34 Swift Testing cases across 7 test suites
 ```
 
 ---

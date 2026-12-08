@@ -49,4 +49,59 @@ struct QuantLabBridgeTests {
         #expect(report.modules.allSatisfy { $0.histogramBins.count == 64 && $0.paramCount > 0 })
         #expect(report.maxSensitivity > 0)
     }
+
+    @Test("coreai-build compile argument builder targets writable bundle directory and host arch on macOS only")
+    func coreAIBuildCompileArgumentBuilder() {
+        #expect(AssetDiscoveryService.mapMetalArchitectureToCoreAI("applegpu_g17g") == "h17g")
+        #expect(AssetDiscoveryService.mapMetalArchitectureToCoreAI("applegpu_g15c") == "h15c")
+        #expect(AssetDiscoveryService.mapMetalArchitectureToCoreAI("unknown_gpu") == nil)
+
+        let macArgs = AssetDiscoveryService.buildCoreAIBuildCompileArguments(
+            aimodelPath: "/tmp/exports/model/model.aimodel",
+            platform: .macOS,
+            outputDirectory: "/tmp/exports/model",
+            hostArchitecture: "h17g"
+        )
+        #expect(macArgs == [
+            "coreai-build", "compile", "/tmp/exports/model/model.aimodel",
+            "--output", "/tmp/exports/model",
+            "--platform", "macOS",
+            "--architecture", "h17g",
+        ])
+
+        let iosArgs = AssetDiscoveryService.buildCoreAIBuildCompileArguments(
+            aimodelPath: "/tmp/exports/model/model.aimodel",
+            platform: .iOS,
+            outputDirectory: "/tmp/exports/model",
+            hostArchitecture: "h17g"
+        )
+        #expect(iosArgs == [
+            "coreai-build", "compile", "/tmp/exports/model/model.aimodel",
+            "--output", "/tmp/exports/model",
+            "--platform", "iOS",
+        ])
+    }
+
+    @Test("runCoreAIBuildCompile writes .aimodelc into writable bundle directory without read-only volume errors")
+    func coreAIBuildCompileWritableBundleDir() async throws {
+        let sourceAimodel = URL(fileURLWithPath: "\(QuantLabDocument.default4BitExportPath)/qwen3_0_6b_4bit_dynamic.aimodel")
+        let tempBundleDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quantlab-aot-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBundleDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempBundleDir)
+        }
+
+        let linkedAimodel = tempBundleDir.appendingPathComponent("qwen3_0_6b_4bit_dynamic.aimodel")
+        try FileManager.default.createSymbolicLink(at: linkedAimodel, withDestinationURL: sourceAimodel)
+
+        let output = try await AssetDiscoveryService.shared.runCoreAIBuildCompile(
+            aimodelPath: linkedAimodel.path,
+            platform: .macOS
+        )
+        #expect(!output.localizedCaseInsensitiveContains("read only"))
+
+        let children = try FileManager.default.contentsOfDirectory(atPath: tempBundleDir.path)
+        #expect(children.contains { $0.hasSuffix(".aimodelc") })
+    }
 }

@@ -1,6 +1,7 @@
 import CoreAI
 import Darwin
 import Foundation
+import Metal
 
 /// Discovers and inspects `.aimodel` bundles using `CoreAI.AIModelAsset` and `xcrun coreai-build`.
 public actor AssetDiscoveryService {
@@ -137,16 +138,86 @@ public actor AssetDiscoveryService {
         )
     }
 
-    /// Runs `xcrun coreai-build compile <aimodelPath> --platform <macOS|iOS>` ahead of time.
+    /// Maps the current Metal GPU architecture name (e.g. `applegpu_g17g`) to a `coreai-build` target (`h17g`).
+    public nonisolated static func detectHostCoreAIArchitecture() -> String? {
+        guard let rawName = MTLCreateSystemDefaultDevice()?.architecture.name else {
+            return nil
+        }
+        return mapMetalArchitectureToCoreAI(rawName)
+    }
+
+    /// Converts Metal architecture names like `applegpu_g17g` into `coreai-build` architecture IDs like `h17g`.
+    public nonisolated static func mapMetalArchitectureToCoreAI(_ metalArchitectureName: String) -> String? {
+        let lowercased = metalArchitectureName.lowercased()
+        let prefix = "applegpu_g"
+        guard lowercased.hasPrefix(prefix) else { return nil }
+        let suffix = String(lowercased.dropFirst(prefix.count))
+        guard !suffix.isEmpty, suffix.range(of: #"^[0-9]+[a-z]+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return "h\(suffix)"
+    }
+
+    /// Builds `xcrun` arguments for `coreai-build compile` targeting a writable bundle directory.
+    public nonisolated static func buildCoreAIBuildCompileArguments(
+        aimodelPath: String,
+        platform: CompressionTargetPlatform,
+        outputDirectory: String,
+        hostArchitecture: String? = nil
+    ) -> [String] {
+        let platformFlag = platform == .macOS ? "macOS" : "iOS"
+        var args = [
+            "coreai-build",
+            "compile",
+            aimodelPath,
+            "--output",
+            outputDirectory,
+            "--platform",
+            platformFlag,
+        ]
+        if platform == .macOS, let hostArchitecture, !hostArchitecture.isEmpty {
+            args += ["--architecture", hostArchitecture]
+        }
+        return args
+    }
+
+    /// Runs `xcrun coreai-build compile <aimodelPath> --output <bundleDir> --platform <macOS|iOS>` ahead of time.
     public func runCoreAIBuildCompile(
         aimodelPath: String,
         platform: CompressionTargetPlatform
     ) async throws -> String {
-        let platformFlag = platform == .macOS ? "macOS" : "iOS"
-        return try await SubprocessRunner.runCapture(
-            executablePath: "/usr/bin/xcrun",
-            arguments: ["coreai-build", "compile", aimodelPath, "--platform", platformFlag]
+        let bundleDir = URL(fileURLWithPath: aimodelPath).deletingLastPathComponent().path
+        let hostArch = platform == .macOS ? Self.detectHostCoreAIArchitecture() : nil
+        let args = Self.buildCoreAIBuildCompileArguments(
+            aimodelPath: aimodelPath,
+            platform: platform,
+            outputDirectory: bundleDir,
+            hostArchitecture: hostArch
         )
+
+        do {
+            return try await SubprocessRunner.runCapture(
+                executablePath: "/usr/bin/xcrun",
+                arguments: args,
+                workingDirectory: bundleDir
+            )
+        } catch {
+            // If coreai-build does not recognize a newly released GPU target string, retry with all targets.
+            if hostArch != nil, error.localizedDescription.contains("Unknown architecture") {
+                let fallbackArgs = Self.buildCoreAIBuildCompileArguments(
+                    aimodelPath: aimodelPath,
+                    platform: platform,
+                    outputDirectory: bundleDir,
+                    hostArchitecture: nil
+                )
+                return try await SubprocessRunner.runCapture(
+                    executablePath: "/usr/bin/xcrun",
+                    arguments: fallbackArgs,
+                    workingDirectory: bundleDir
+                )
+            }
+            throw error
+        }
     }
 
     private func directorySize(at url: URL) -> Int64 {
