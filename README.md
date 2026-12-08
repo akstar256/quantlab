@@ -38,12 +38,18 @@ Compressing a transformer (such as `Qwen3-0.6B`) from FP16 down to 4-bit or mixe
 - **LLM Compression Researchers** studying how per-layer excess kurtosis ($\kappa$), $3\sigma$ outliers, and 4-bit quantization MSE relate to token-level KL divergence and downstream task accuracy.
 - **Apple Silicon Developers** experimenting with `apple/coreai-models`, `FoundationModels`, `coreai-build`, and Apple's `Evaluations` framework.
 
+### Supported Models
+
+QuantLab's weight inspector (`inspect_weights.py`), Metal Layer Topography, Logit Diff Arena, and `coreai-opt` YAML exporter dynamically adapt to **any transformer architecture and layer count** supported by [`apple/coreai-models`](https://github.com/apple/coreai-models) (e.g., Qwen3 / Qwen3.5, Gemma 3 / 4, Mistral 7B, Phi-4 Mini, SmolLM2 / SmolLM3, OLMo2 — across both single and sharded `model.safetensors.index.json` checkpoints).
+
+> **`Qwen/Qwen3-0.6B` in Quickstart & Screenshots:** `Qwen/Qwen3-0.6B` (28 layers) is used in the screenshots and Quickstart below because it exports in under a minute and lets 16–24 GB Macs hold both FP16 and 4-bit bundles in Unified Memory simultaneously.
+
 ---
 
 ## Screenshots
 
 ### 1. Layer Topography & Weight Inspector (`Metal`)
-Inspect all **28 layers × 7 projections** (`Q`, `K`, `V`, `O`, `Gate`, `Up`, `Down`) rendered on Metal at 120fps. Scan excess kurtosis ($\kappa$), jump directly to **Top Hotspots**, **Brush Paint** per-layer bit-widths, protect outlier layers ($\kappa \ge 3$), inspect 64-bin weight histograms, and watch the live `coreai-opt` YAML update automatically.
+Inspect every transformer layer × 7 projections (`Q`, `K`, `V`, `O`, `Gate`, `Up`, `Down` — e.g., `28 × 7` on `Qwen3-0.6B`) rendered on Metal at 120fps. Scan excess kurtosis ($\kappa$), jump directly to **Top Hotspots**, **Brush Paint** per-layer bit-widths, protect outlier layers ($\kappa \ge 3$), inspect 64-bin weight histograms, and watch the live `coreai-opt` YAML update automatically.
 
 ![QuantLab Layer Topography](docs/screenshots/layer-topography.png)
 
@@ -73,7 +79,7 @@ First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-
 - **Drag-to-Reorder Compression Pipeline:** Configure and reorder `Outlier Channel Protection`, `Mixed-Bit Weight Compression`, `KV-Cache Quantization`, `FP8 Activation Calibration`, and `AOT Compile (coreai-build)`.
 - **Live Unified Memory Budget Gauge:** Estimates compressed weight + KV-cache + runtime activation footprint against your Mac's physical Unified Memory alongside live process memory pressure (`MemoryPressureGaugeView`).
 - **One-Click `.aimodel` Export & Clean Cancellation:** Streams `uv run python -m coreai_models.llm.export` and optional `xcrun coreai-build compile` logs directly in the inspector, with immediate subprocess-group cancellation (`SIGTERM` across `uv` and child Python workers).
-- **Document-Based `.quantlab` Packages:** Full macOS `DocumentGroup` autosave and `UndoManager` integration storing `layer-specs.json`, `weight-stats.json`, `benchmark-runs.json`, `eval-summary.json`, and `coreai-opt-config.yaml`.
+- **Document-Based `.quantlab` Packages:** Full macOS `DocumentGroup` autosave and `UndoManager` integration storing `layer-specs.json`, `weight-stats.json`, `benchmark-runs.json`, `eval-summary.json`, and `recipe.yaml`.
 - **Shortcuts & App Intents:** Exposes `RunCompressionJobIntent` and `BenchmarkSummarySnippetIntent` for macOS automation.
 
 ---
@@ -107,14 +113,14 @@ xcrun --find coreai-build
   ```bash
   brew install uv
   ```
-- **Hugging Face `Qwen/Qwen3-0.6B` Checkpoint** — Default architecture (`Qwen3ForCausalLM`, 28 layers, ~596M tied parameters):
+- **Hugging Face `Qwen/Qwen3-0.6B` Checkpoint** — Quickstart architecture (`Qwen3ForCausalLM`, 28 layers, ~596M tied parameters):
   - Model Card & Weights: [huggingface.co/Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)
   - Libraries used for weight scanning: [PyTorch](https://pytorch.org/) · [`safetensors`](https://huggingface.co/docs/safetensors/index) · [`huggingface_hub`](https://huggingface.co/docs/huggingface_hub/index)
 
 ### 3. Setup Guide (Models & Python Environments)
 
 #### Step A — Clone `coreai-models` and Export Baseline / Candidate `.aimodel` Bundles
-QuantLab links `coreai-models` as a local Swift Package at `~/Downloads/coreai-models` and checks `~/Downloads/coreai-models/exports` by default:
+QuantLab links `coreai-models` as a local Swift Package and checks `~/Downloads/coreai-models/exports` by default:
 
 ```bash
 git clone https://github.com/apple/coreai-models.git ~/Downloads/coreai-models
@@ -124,32 +130,34 @@ uv sync
 # 1. Export FP16 Baseline (~1.11 GB)
 uv run python -m coreai_models.llm.export Qwen/Qwen3-0.6B \
   --compression none \
+  --include-debug-info \
   --output-dir ./exports \
   --output-name qwen3_0_6b_dynamic
 
 # 2. Export 4-bit Dynamic Candidate (~0.31 GB)
 uv run python -m coreai_models.llm.export Qwen/Qwen3-0.6B \
   --compression 4bit_weights_8bit_kv_cache \
+  --include-debug-info \
   --output-dir ./exports \
   --output-name qwen3_0_6b_4bit_dynamic
 ```
 
 > **Note:** Exporting `Qwen/Qwen3-0.6B` also caches the Hugging Face `model.safetensors` snapshot under `~/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/`, which QuantLab automatically detects on launch. You can also browse to any other local `.aimodel` folder or checkpoint inside the sidebar.
+>
+> **Optional `HF_TOKEN` Note:** Public models like Qwen3 require no authentication. To export gated Hugging Face models (such as Gemma or Llama) or get higher download rate limits, run `huggingface-cli login` once to save a free Read token.
 
 #### Step B — Create the Python Weight Inspector Environment (`QuantLabEnv`)
-`WeightInspectorWorker` executes `App/Resources/inspect_weights.py` using `/Users/<you>/QuantLabEnv/.venv/bin/python` (configured in `WeightInspectorWorker.swift`):
+`WeightInspectorWorker` executes `App/Resources/inspect_weights.py` using `~/QuantLabEnv/.venv/bin/python` (resolved dynamically via `NSHomeDirectory()`):
 
 ```bash
 uv venv ~/QuantLabEnv/.venv --python 3.12
-~/QuantLabEnv/.venv/bin/python -m pip install torch safetensors
+uv pip install --python ~/QuantLabEnv/.venv/bin/python torch safetensors
 ```
 
 #### Step C — Local Path Configuration (If Your Directories Differ)
-Out of the box, the repository uses the following default local paths for convenience. Update them if your local checkout locations differ:
-1. `New Project.xcodeproj/project.xcproj` → `"packages"` local path to `coreai-models` (`../../../../../../Downloads/coreai-models`).
-2. `App/QuantLabBridge/CompressionExportWorker.swift` → `coreAIModelsRepoPath`.
-3. `App/QuantLabBridge/WeightInspectorWorker.swift` → `pythonExecutablePath` (`QuantLabEnv/.venv/bin/python`).
-4. `App/QuantLabDocument/QuantLabDocument.swift` → `defaultExportsDirectory`, `default4BitExportPath`, and `defaultFP16ExportPath`.
+All Swift runtime paths (`~/Downloads/coreai-models`, `~/Downloads/coreai-models/exports`, and `~/QuantLabEnv/.venv/bin/python`) resolve automatically via `NSHomeDirectory()` so any user following Steps A & B works out of the box.
+
+Only the local Swift package path in `New Project.xcodeproj/project.xcproj` (`"packages"` → `../../../../../../Downloads/coreai-models`) needs re-pointing in Xcode if you clone `quantlab` at a different folder depth or store `coreai-models` outside `~/Downloads/coreai-models`.
 
 ---
 
@@ -157,7 +165,8 @@ Out of the box, the repository uses the following default local paths for conven
 
 1. Open `New Project.xcodeproj` in **Xcode 27.0+**.
 2. Wait for Swift Package Manager to resolve `coreai-models` and its transitive dependencies (`swift-transformers`, `swift-huggingface`, `swift-jinja`, `xgrammar`, `swift-collections`, `swift-crypto`, `yyjson`, `EventSource`).
-3. Select the **`New Project`** scheme (`QuantLab.app`) with destination **My Mac**, and press **Cmd + R** (`⌘R`).
+3. Under **Signing & Capabilities** for `New Project`, select your own **Signing Team** (or *Sign to Run Locally*), and keep **App Sandbox disabled** (`ENABLE_APP_SANDBOX = NO`) so QuantLab can invoke your local `uv`, Python, and `xcrun coreai-build` subprocesses.
+4. Select the **`New Project`** scheme (`QuantLab.app`) with destination **My Mac**, and press **Cmd + R** (`⌘R`).
 
 > **Replaying Onboarding:** After completing onboarding once, you can reopen it anytime from the macOS menu bar via **QuantLab → Show Welcome & Onboarding…** or **Help → Show Welcome & Onboarding…**.
 

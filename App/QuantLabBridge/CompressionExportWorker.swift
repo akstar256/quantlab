@@ -95,7 +95,8 @@ private final class ExportProcessHandle: @unchecked Sendable {
 
 /// Executes `coreai.llm.export` with generated YAML configs and optional `coreai-build compile`.
 public actor CompressionExportWorker {
-    public static let coreAIModelsRepoPath = "/Users/ameykaulavkar/Downloads/coreai-models"
+    public static let coreAIModelsRepoPath = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Downloads/coreai-models")
     public static let uvExecutablePath = "/opt/homebrew/bin/uv"
 
     public init() {}

@@ -70,9 +70,12 @@ public final class QuantLabDocument: Document {
     public static let readableContentTypes: [UTType] = [.quantlabExperiment]
     public static let writableContentTypes: [UTType] = [.quantlabExperiment]
 
-    public static let defaultExportsDirectory = "/Users/ameykaulavkar/Downloads/coreai-models/exports"
-    public static let default4BitExportPath = "/Users/ameykaulavkar/Downloads/coreai-models/exports/qwen3_0_6b_4bit_dynamic"
-    public static let defaultFP16ExportPath = "/Users/ameykaulavkar/Downloads/coreai-models/exports/qwen3_0_6b_dynamic"
+    public static let defaultExportsDirectory = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Downloads/coreai-models/exports")
+    public static let default4BitExportPath = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Downloads/coreai-models/exports/qwen3_0_6b_4bit_dynamic")
+    public static let defaultFP16ExportPath = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Downloads/coreai-models/exports/qwen3_0_6b_dynamic")
 
     public var architecture: ModelArchitectureProfile
     public var recipe: CompressionRecipe

@@ -8,7 +8,8 @@ public enum WeightInspectionEvent: Sendable {
 
 /// Runs `inspect_weights.py` in `QuantLabEnv` to extract per-layer histograms, kurtosis, and 4-bit MSE.
 public actor WeightInspectorWorker {
-    public static let pythonExecutablePath = "/Users/ameykaulavkar/QuantLabEnv/.venv/bin/python"
+    public static let pythonExecutablePath = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("QuantLabEnv/.venv/bin/python")
 
     public init() {}
 
