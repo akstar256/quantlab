@@ -168,7 +168,6 @@ Only the local Swift package path in `New Project.xcodeproj/project.xcproj` (`"p
 3. Under **Signing & Capabilities** for `New Project`, select your own **Signing Team** (or *Sign to Run Locally*), and keep **App Sandbox disabled** (`ENABLE_APP_SANDBOX = NO`) so QuantLab can invoke your local `uv`, Python, and `xcrun coreai-build` subprocesses.
 4. Select the **`New Project`** scheme (`QuantLab.app`) with destination **My Mac**, and press **Cmd + R** (`⌘R`).
 
-> **Replaying Onboarding:** After completing onboarding once, you can reopen it anytime from the macOS menu bar via **QuantLab → Show Welcome & Onboarding…** or **Help → Show Welcome & Onboarding…**.
 
 ---
 
