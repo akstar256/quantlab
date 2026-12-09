@@ -11,7 +11,7 @@ Built for **macOS 27** with **Swift 6**, **SwiftUI**, **Metal**, **Core AI**, **
 [![Platform](https://img.shields.io/badge/platform-macOS%2027.0%2B%20(Apple%20Silicon)-15171A?style=flat-square)](https://developer.apple.com/documentation/coreai)
 [![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square)](https://www.swift.org/)
 [![CoreAI](https://img.shields.io/badge/Apple-Core%20AI%20%2B%20Metal-38A3A5?style=flat-square)](https://github.com/apple/coreai-models)
-[![Tests](https://img.shields.io/badge/Tests-34%20Passing%20(7%20Suites)-22C55E?style=flat-square)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-44%20Passing%20(8%20Suites)-22C55E?style=flat-square)](#running-tests)
 
 </div>
 
@@ -59,14 +59,14 @@ Run FP16 baseline and quantized candidate `.aimodel` bundles side by side in Uni
 ![QuantLab Logit Diff Arena](docs/screenshots/logit-diff-arena.png)
 
 ### 3. Compression Pareto Frontier & Apple `Evaluations`
-Benchmark variants with Apple's `Evaluations` framework across Reasoning (with `<think>` stripping and `\boxed{...}` extraction), Arithmetic, Factual QA, Coding, and Logic. Compare **Effective BPW vs. Accuracy (%)** on the Pareto chart alongside decode throughput (`tok/s`), bundle size, and deduplicated run history.
+Benchmark variants with Apple's `Evaluations` framework using the **15-question Built-in Suite** (`Reasoning`, `Arithmetic`, `Factual QA`, `Coding`, `Logic`), an in-app **Custom Test Set** editor, or **Custom `.jsonl` Imports** with automatic schema detection (canonical, GSM8K `####`, instruction/output) and fallback key mapping. Includes `<think>` stripping & cutoff detection, `\boxed{...}` / `Yes`/`No` verdict extraction, and Pareto plotting of **Effective BPW vs. Accuracy (%)**—with Mixed 4/8-bit (`qwen3_0_6b_mixed48`) reaching **87% (13/15)** at **194 tok/s** (`0.45 GB`).
 
 ![QuantLab Pareto and Evaluations](docs/screenshots/pareto-evals.png)
 
 ### 4. Interactive 4-Stage Onboarding
-First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-powered interactive introduction covering real-time quantization precision, outlier protection, KL logit diff scrubbing, and automatic hardware/toolchain probing.
+First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-powered interactive 4-stage introduction: **01 Quantize in Real Time**, **02 Protect the Outliers**, **03 Diff Every Token in Unified Memory**, and **04 Your Lab Is Ready** (live hardware, Xcode toolchain, `.aimodel` bundle, and `uv` environment probing).
 
-![QuantLab Interactive Onboarding](docs/screenshots/onboarding-quantize.png)
+![QuantLab Interactive Onboarding](docs/screenshots/onboarding.jpg)
 
 ---
 
@@ -74,12 +74,13 @@ First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-
 
 - **Real Weight Profiling (`safetensors` → Metal):** Scans Hugging Face checkpoints via `inspect_weights.py` to compute excess kurtosis, $3\sigma$ outlier ratios, 4-bit block-32 MSE, sensitivity scores, and 64-bin weight distributions per tensor.
 - **Platform-Aware `coreai-opt` YAML Generation:**
-  - **macOS (`Eager` / `Graph`):** Emits `quantization_config` with automatic fused `self_attn.qkv_proj` promotion (highest precision across `Q/K/V` wins) and mutable KV-cache quantization (`INT8` / `FP8`).
+  - **macOS (`Eager` / `Graph`):** Emits `quantization_config` with automatic fused `self_attn.qkv_proj` promotion (highest precision across `Q/K/V` wins) and opt-in mutable KV-cache quantization (`INT8` / `FP8`). The `Mixed 4/8-bit` preset defaults to `Eager` mode with `FP16 (Uncompressed)` KV Cache so mixed-precision weight exports aren't degraded by static KV-cache quantization unless explicitly enabled.
   - **iOS:** Emits `kmeans_palettization_config` (LUT palettization) tailored for iOS Core AI deployment.
+- **Flexible Apple `Evaluations` Workbench (`Built-in` / `Custom` / `.jsonl`):** Run serialized evaluations across the 15-question built-in suite, author and export custom prompt/answer sets in a native macOS sheet, or import external `.jsonl` datasets with automatic field detection and interactive key mapping.
 - **Drag-to-Reorder Compression Pipeline:** Configure and reorder `Outlier Channel Protection`, `Mixed-Bit Weight Compression`, `KV-Cache Quantization`, `FP8 Activation Calibration`, and `AOT Compile (coreai-build)`.
 - **Live Unified Memory Budget Gauge:** Estimates compressed weight + KV-cache + runtime activation footprint against your Mac's physical Unified Memory alongside live process memory pressure (`MemoryPressureGaugeView`).
-- **One-Click `.aimodel` Export & Clean Cancellation:** Streams `uv run python -m coreai_models.llm.export` and optional `xcrun coreai-build compile` logs directly in the inspector, with immediate subprocess-group cancellation (`SIGTERM` across `uv` and child Python workers).
-- **Document-Based `.quantlab` Packages:** Full macOS `DocumentGroup` autosave and `UndoManager` integration storing `layer-specs.json`, `weight-stats.json`, `benchmark-runs.json`, `eval-summary.json`, and `recipe.yaml`.
+- **One-Click `.aimodel` Export & Host AOT Compile:** Streams `uv run python -m coreai_models.llm.export` and host-targeted `xcrun coreai-build compile` (writing `.aimodelc` directly inside the writable export folder) in the inspector, with immediate subprocess-group cancellation (`SIGTERM` across `uv` and child Python workers).
+- **Document-Based `.quantlab` Packages:** Full macOS `DocumentGroup` autosave and `UndoManager` integration storing `layer-specs.json`, `weight-stats.json`, `benchmark-runs.json`, `eval-summary.json`, `custom-eval.jsonl`, and `recipe.yaml`.
 - **Shortcuts & App Intents:** Exposes `RunCompressionJobIntent` and `BenchmarkSummarySnippetIntent` for macOS automation.
 
 ---
@@ -173,7 +174,7 @@ Only the local Swift package path in `New Project.xcodeproj/project.xcproj` (`"p
 
 ## Running Tests
 
-The `QuantLabTests` target contains **34 tests across 7 suites** covering quantization math, YAML export validation across recipe combinations, `.quantlab` package persistence & undo, weight inspection, `coreai-build` asset discovery, dual-model KL logit diffing, Apple `Evaluations` grading, App Intents, and onboarding layout/state bounds.
+The `QuantLabTests` target contains **44 tests across 8 suites** covering quantization math, YAML export validation across recipe & KV-cache combinations, `.quantlab` package persistence & undo, weight inspection, `coreai-build` asset discovery/compile, dual-model KL logit diffing, Apple `Evaluations` grading (including `.jsonl` schema parsing, `<think>` cutoffs, and `Yes`/`No` verdict extraction), App Intents, and onboarding layout/state bounds.
 
 Run the full macOS test suite in Xcode (**Cmd + U**) or from Terminal:
 
@@ -195,15 +196,15 @@ App/
 ├── Info.plist                    # Bundle metadata & .quantlab UTType declaration
 ├── Resources/
 │   └── inspect_weights.py        # Safetensors scanner (64-bin histograms, kurtosis, 3σ outliers, 4-bit MSE)
-├── QuantLabCore/                 # Pure Swift domain models, BPW/memory math, CoreAI-Opt YAML generator
+├── QuantLabCore/                 # Pure Swift domain models, BPW/memory math, EvalDataset/JSONL parser, CoreAI-Opt YAML
 ├── QuantLabDocument/             # .quantlab Document package persistence, snapshots, UndoManager mutations
 ├── QuantLabBridge/               # Subprocess bridges (WeightInspectorWorker, AssetDiscoveryService, CompressionExportWorker)
-├── QuantLabRuntime/              # Live Core AI dual-model LogitDiffEngine, QuantEvaluationsRunner, UnifiedMemoryMonitor
+├── QuantLabRuntime/              # Serialized Core AI dual-model LogitDiffEngine, QuantEvaluationsRunner, UnifiedMemoryMonitor
 ├── QuantLabShaders/              # Metal shaders & MTKView wrappers (28×7 topography, KL ribbon, memory gauge)
-├── QuantLabUI/                   # Main workspace views (Sidebar, Cockpit, Layer Inspector, Logit Diff Arena, Pareto & Evals)
+├── QuantLabUI/                   # Main workspace views (Sidebar, Cockpit, Inspector, Logit Diff, Pareto & Custom Eval Sheets)
 ├── QuantLabOnboarding/           # 4-stage 120fps Metal onboarding views, shader wrappers & environment probe
 └── QuantLabIntents/              # App Intents & Shortcuts integration
-QuantLabTests/                    # 34 Swift Testing cases across 7 test suites
+QuantLabTests/                    # 44 Swift Testing cases across 8 test suites
 ```
 
 ---

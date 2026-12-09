@@ -368,19 +368,47 @@ public final class QuantLabSessionViewModel {
             evaluationError = "Select a candidate .aimodel bundle first."
             return
         }
+        var candidateIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidatePath, isDirectory: &candidateIsDir),
+              candidateIsDir.boolValue else {
+            evaluationError = "Selected candidate bundle does not exist on disk."
+            return
+        }
+        if evaluateBaselineToo, let baselinePath = document.baselineAssetPath {
+            var baseIsDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: baselinePath, isDirectory: &baseIsDir),
+                  baseIsDir.boolValue else {
+                evaluationError = "Selected baseline bundle does not exist on disk."
+                return
+            }
+        }
+        let activeItems = document.activeEvalItems
+        let suiteName = document.evalSuiteSource.displayName
+        guard !activeItems.isEmpty else {
+            evaluationError = "The selected test suite (\(suiteName)) has no questions."
+            return
+        }
+
+        if isRunningLogitDiff {
+            cancelLogitDiff()
+        }
 
         isRunningEvaluation = true
         evaluationError = nil
-        evaluationStatus = "Preparing Apple Evaluations…"
+        evaluationStatus = "Preparing \(suiteName) (\(activeItems.count) Qs)…"
 
         evaluationTask?.cancel()
         evaluationTask = Task { [weak self] in
             guard let self else { return }
             do {
+                await self.logitDiffEngine.unloadAll()
+
                 if evaluateBaselineToo, let baselinePath = self.document.baselineAssetPath {
-                    self.evaluationStatus = "Evaluating FP16 Baseline with Evaluations…"
+                    self.evaluationStatus = "Evaluating FP16 Baseline on \(suiteName) (\(activeItems.count) Qs)…"
                     let baseDesc = try? await AssetDiscoveryService.shared.inspectAsset(at: baselinePath)
                     let baseDiff = try await self.measureThroughput(baselinePath: baselinePath, candidatePath: baselinePath)
+                    await self.logitDiffEngine.unloadAll()
+
                     let (_, baseRun) = try await self.evaluationsRunner.evaluateVariant(
                         at: baselinePath,
                         variantName: baseDesc?.displayName ?? "FP16 Baseline",
@@ -389,13 +417,15 @@ public final class QuantLabSessionViewModel {
                         prefillLatencyMs: baseDiff.baselinePrefillMs,
                         decodeTokensPerSecond: baseDiff.baselineDecodeTokensPerSec,
                         peakUnifiedMemoryMB: baseDiff.peakUnifiedMemoryMB,
-                        meanKLDivergence: 0.0
+                        meanKLDivergence: 0.0,
+                        items: activeItems,
+                        suiteName: suiteName
                     )
                     self.document.addBenchmarkRun(baseRun, undoManager: self.undoManager)
                     self.selectedBenchmarkID = baseRun.id
                 }
 
-                self.evaluationStatus = "Evaluating Candidate with Apple Evaluations…"
+                self.evaluationStatus = "Evaluating Candidate on \(suiteName) (\(activeItems.count) Qs)…"
                 let candDesc = try? await AssetDiscoveryService.shared.inspectAsset(at: candidatePath)
                 let diffMetrics: LogitDiffRunResult
                 if let last = self.lastDiffResult,
@@ -406,6 +436,7 @@ public final class QuantLabSessionViewModel {
                         baselinePath: self.document.baselineAssetPath,
                         candidatePath: candidatePath
                     )
+                    await self.logitDiffEngine.unloadAll()
                 }
 
                 let estimatedBPW: Double
@@ -425,13 +456,25 @@ public final class QuantLabSessionViewModel {
                     prefillLatencyMs: diffMetrics.candidatePrefillMs,
                     decodeTokensPerSecond: diffMetrics.candidateDecodeTokensPerSec,
                     peakUnifiedMemoryMB: diffMetrics.peakUnifiedMemoryMB,
-                    meanKLDivergence: diffMetrics.meanKLDivergence
+                    meanKLDivergence: diffMetrics.meanKLDivergence,
+                    items: activeItems,
+                    suiteName: suiteName
                 )
 
                 self.lastEvaluationReport = report
                 self.document.addBenchmarkRun(run, undoManager: self.undoManager)
                 self.selectedBenchmarkID = run.id
-                self.evaluationStatus = String(format: "Completed: %.0f%% accuracy (%.1f tok/s)", report.accuracyScore * 100, run.decodeTokensPerSecond)
+
+                let passedCount = report.outcomes.filter(\.passed).count
+                let totalCount = report.outcomes.count
+                let pct = Int((report.accuracyScore * 100).rounded())
+                self.evaluationStatus = String(
+                    format: "Completed: %d/%d passed (%d%%) • %.1f tok/s",
+                    passedCount,
+                    totalCount,
+                    pct,
+                    run.decodeTokensPerSecond
+                )
             } catch is CancellationError {
                 self.evaluationStatus = "Cancelled"
             } catch {

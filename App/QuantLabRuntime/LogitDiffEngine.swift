@@ -48,6 +48,33 @@ public enum LogitDiffEvent: Sendable {
     case completed(LogitDiffRunResult)
 }
 
+/// Process-wide non-reentrant async FIFO mutex serializing CoreAI inference and model lifecycle operations.
+actor CoreAIExecutionGate {
+    static let shared = CoreAIExecutionGate()
+
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
+    }
+}
+
 /// Dual-model Core AI inference & token-by-token logit-diff actor.
 public actor LogitDiffEngine {
     private struct LoadedSequentialSlot {
@@ -71,11 +98,13 @@ public actor LogitDiffEngine {
 
     public init() {}
 
-    public func unloadAll() {
+    public func unloadAll() async {
+        await CoreAIExecutionGate.shared.acquire()
         baselineSeq = nil
         candidateSeq = nil
         baselineFast = nil
         candidateFast = nil
+        await CoreAIExecutionGate.shared.release()
     }
 
     /// Runs live side-by-side generation (pipelined GPU throughput) AND teacher-forced logit diff (sequential).
@@ -87,7 +116,9 @@ public actor LogitDiffEngine {
     ) -> AsyncThrowingStream<LogitDiffEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                await CoreAIExecutionGate.shared.acquire()
                 do {
+                    try Task.checkCancellation()
                     let resolvedBaselinePath = baselinePath ?? candidatePath
                     let baselineName = URL(fileURLWithPath: resolvedBaselinePath).lastPathComponent
                     let candidateName = URL(fileURLWithPath: candidatePath).lastPathComponent
@@ -230,10 +261,12 @@ public actor LogitDiffEngine {
                         steps: diffSteps
                     )
 
+                    await CoreAIExecutionGate.shared.release()
                     continuation.yield(.status("Comparison complete"))
                     continuation.yield(.completed(result))
                     continuation.finish()
                 } catch {
+                    await CoreAIExecutionGate.shared.release()
                     continuation.finish(throwing: error)
                 }
             }

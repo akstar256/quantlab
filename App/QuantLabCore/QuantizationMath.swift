@@ -82,6 +82,8 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
     public var meanKLDivergence: Double?
     public var evaluationScore: Double?
     public var evaluationSummary: String?
+    public var suiteName: String?
+    public var questionCount: Int?
 
     public init(
         id: UUID = UUID(),
@@ -95,7 +97,9 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
         peakUnifiedMemoryMB: Double,
         meanKLDivergence: Double? = nil,
         evaluationScore: Double? = nil,
-        evaluationSummary: String? = nil
+        evaluationSummary: String? = nil,
+        suiteName: String? = nil,
+        questionCount: Int? = nil
     ) {
         self.id = id
         self.variantName = variantName
@@ -109,6 +113,8 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
         self.meanKLDivergence = meanKLDivergence
         self.evaluationScore = evaluationScore
         self.evaluationSummary = evaluationSummary
+        self.suiteName = suiteName
+        self.questionCount = questionCount
     }
 }
 

@@ -375,21 +375,17 @@ public struct CompressionRecipe: Codable, Sendable, Equatable {
                 }
                 specs[idx] = LayerCompressionSpec(layerIndex: idx, moduleFormats: map)
             }
-            var stages = CompressionPipelineStage.defaultStages
-            if let kvIdx = stages.firstIndex(where: { $0.kind == .kvCacheQuantization }) {
-                stages[kvIdx].isEnabled = true
-            }
             return CompressionRecipe(
                 name: "Mixed 4/8-bit Boundary Protected",
                 preset: .mixedFourEightBit,
                 targetPlatform: .macOS,
-                executionMode: .graph,
+                executionMode: .eager,
                 defaultWeightFormat: .int4PerBlock(blockSize: 32),
                 embeddingFormat: .int8,
-                kvCacheFormat: .int8,
+                kvCacheFormat: .none,
                 excludedModuleTypes: [.sdpa, .rmsNorm, .rope],
                 layerSpecs: specs,
-                stages: stages
+                stages: CompressionPipelineStage.defaultStages
             )
 
         case .threeBitPalettized:

@@ -1,5 +1,22 @@
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
+
+private enum EvalSuiteModeOption: String, CaseIterable, Identifiable {
+    case builtIn15
+    case customEditor
+    case importedJSONL
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .builtIn15: "Built-in (15 Qs)"
+        case .customEditor: "Custom Test Set"
+        case .importedJSONL: "Import .jsonl"
+        }
+    }
+}
 
 /// Tab 3: Swift Charts Pareto frontier (Effective BPW vs Apple Evaluations Accuracy) and task breakdown.
 public struct ParetoFrontierView: View {
@@ -8,6 +25,11 @@ public struct ParetoFrontierView: View {
 
     @Environment(\.undoManager) private var undoManager
     @State private var hoveredRunID: UUID?
+    @State private var showingCustomEditor = false
+    @State private var showingJSONLImporter = false
+    @State private var pendingJSONLMapping: PendingJSONLMapping?
+    @State private var lastImportedFile: (path: String, name: String)?
+    @State private var wantsImportedModeWithoutFile = false
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -18,6 +40,24 @@ public struct ParetoFrontierView: View {
     public init(document: QuantLabDocument, session: QuantLabSessionViewModel) {
         self.document = document
         self.session = session
+    }
+
+    private var activeModeOption: EvalSuiteModeOption {
+        if wantsImportedModeWithoutFile && document.importedEvalItems.isEmpty {
+            return .importedJSONL
+        }
+        switch document.evalSuiteSource {
+        case .builtIn15: return .builtIn15
+        case .customEditor: return .customEditor
+        case .importedJSONL: return .importedJSONL
+        }
+    }
+
+    private var activeQuestionCount: Int {
+        if wantsImportedModeWithoutFile && document.importedEvalItems.isEmpty {
+            return 0
+        }
+        return document.activeEvalItems.count
     }
 
     public var body: some View {
@@ -55,21 +95,223 @@ public struct ParetoFrontierView: View {
             evaluationBreakdownCard
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            if case .importedJSONL(let path, let name) = document.evalSuiteSource {
+                lastImportedFile = (path, name)
+            }
+        }
+        .onChange(of: document.evalSuiteSource) { _, newValue in
+            if case .importedJSONL(let path, let name) = newValue {
+                lastImportedFile = (path, name)
+                wantsImportedModeWithoutFile = false
+            }
+        }
+        .sheet(isPresented: $showingCustomEditor) {
+            CustomEvalEditorSheet(document: document)
+        }
+        .sheet(item: $pendingJSONLMapping) { pending in
+            JSONLFieldMappingSheet(pending: pending, document: document)
+        }
+        .fileImporter(
+            isPresented: $showingJSONLImporter,
+            allowedContentTypes: [.jsonlDataset, .json, .plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            handleJSONLImportResult(result)
+        }
     }
 
     private var actionHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    evaluationButtons
+                    Spacer(minLength: 8)
+                    evaluationStatusLabel
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        evaluationButtons
+                    }
+                    evaluationStatusLabel
+                }
+            }
+
+            suiteSelectorBar
+        }
+    }
+
+    private var suiteSelectorBar: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                evaluationButtons
-                Spacer(minLength: 8)
-                evaluationStatusLabel
+                suitePicker
+                suiteContextControls
+                Spacer(minLength: 0)
             }
 
             VStack(alignment: .leading, spacing: 6) {
+                suitePicker
                 HStack(spacing: 8) {
-                    evaluationButtons
+                    suiteContextControls
                 }
-                evaluationStatusLabel
+            }
+        }
+    }
+
+    private var suitePicker: some View {
+        HStack(spacing: 8) {
+            Text("Test Suite")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            Picker("Test Suite", selection: suiteSelectionBinding) {
+                ForEach(EvalSuiteModeOption.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(session.isRunningEvaluation)
+        }
+    }
+
+    @ViewBuilder
+    private var suiteContextControls: some View {
+        switch activeModeOption {
+        case .builtIn15:
+            Text("15 Qs · 5 categories")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+
+        case .customEditor:
+            HStack(spacing: 8) {
+                Text("Custom Test Set · \(document.customEvalItems.count) Qs")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                Button("Edit Set…", systemImage: "slider.horizontal.3") {
+                    showingCustomEditor = true
+                }
+                .controlSize(.small)
+                .disabled(session.isRunningEvaluation)
+            }
+
+        case .importedJSONL:
+            HStack(spacing: 8) {
+                if case .importedJSONL(_, let fileName) = document.evalSuiteSource, !document.importedEvalItems.isEmpty {
+                    Text("\(fileName) · \(document.importedEvalItems.count) Qs")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button("Change File…", systemImage: "doc.badge.plus") {
+                        showingJSONLImporter = true
+                    }
+                    .controlSize(.small)
+                    .disabled(session.isRunningEvaluation)
+                } else {
+                    Text("No .jsonl file loaded")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button("Import .jsonl…", systemImage: "doc.badge.plus") {
+                        showingJSONLImporter = true
+                    }
+                    .controlSize(.small)
+                    .disabled(session.isRunningEvaluation)
+                }
+            }
+        }
+    }
+
+    private var suiteSelectionBinding: Binding<EvalSuiteModeOption> {
+        Binding(
+            get: { activeModeOption },
+            set: { newOption in
+                switch newOption {
+                case .builtIn15:
+                    wantsImportedModeWithoutFile = false
+                    document.setEvalSuiteSource(.builtIn15, undoManager: undoManager)
+
+                case .customEditor:
+                    wantsImportedModeWithoutFile = false
+                    document.setEvalSuiteSource(.customEditor, undoManager: undoManager)
+                    if document.customEvalItems.isEmpty {
+                        showingCustomEditor = true
+                    }
+
+                case .importedJSONL:
+                    if !document.importedEvalItems.isEmpty, let info = lastImportedFile {
+                        wantsImportedModeWithoutFile = false
+                        document.setEvalSuiteSource(
+                            .importedJSONL(filePath: info.path, fileName: info.name),
+                            undoManager: undoManager
+                        )
+                    } else if !document.importedEvalItems.isEmpty {
+                        wantsImportedModeWithoutFile = false
+                        document.setEvalSuiteSource(
+                            .importedJSONL(filePath: "", fileName: "Imported .jsonl"),
+                            undoManager: undoManager
+                        )
+                    } else {
+                        wantsImportedModeWithoutFile = true
+                        showingJSONLImporter = true
+                    }
+                }
+            }
+        )
+    }
+
+    private func handleJSONLImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            session.evaluationError = "Could not open .jsonl file: \(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+
+            do {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                let outcome = try EvalJSONLParser.parse(text: text)
+                switch outcome {
+                case .parsed(let items, let skippedLines):
+                    session.evaluationError = nil
+                    wantsImportedModeWithoutFile = false
+                    lastImportedFile = (url.path, url.lastPathComponent)
+                    document.setImportedEvalSuite(
+                        items: items,
+                        filePath: url.path,
+                        fileName: url.lastPathComponent,
+                        undoManager: undoManager
+                    )
+                    if skippedLines > 0 {
+                        session.evaluationStatus = "Loaded \(items.count) Qs from \(url.lastPathComponent) (\(skippedLines) skipped)"
+                    } else {
+                        session.evaluationStatus = "Loaded \(items.count) Qs from \(url.lastPathComponent)"
+                    }
+
+                case .needsFieldMapping(let availableKeys, let sampleValues):
+                    session.evaluationError = nil
+                    pendingJSONLMapping = PendingJSONLMapping(
+                        filePath: url.path,
+                        fileName: url.lastPathComponent,
+                        rawText: text,
+                        availableKeys: availableKeys,
+                        sampleValues: sampleValues
+                    )
+                }
+            } catch {
+                session.evaluationError = error.localizedDescription
             }
         }
     }
@@ -91,14 +333,14 @@ public struct ParetoFrontierView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .fixedSize()
-            .disabled(document.candidateAssetPath == nil)
+            .disabled(document.candidateAssetPath == nil || activeQuestionCount == 0)
 
             Button("Evaluate Baseline + Candidate", systemImage: "chart.bar.xaxis") {
                 session.runAppleEvaluations(evaluateBaselineToo: true)
             }
             .controlSize(.small)
             .fixedSize()
-            .disabled(document.candidateAssetPath == nil || document.baselineAssetPath == nil)
+            .disabled(document.candidateAssetPath == nil || document.baselineAssetPath == nil || activeQuestionCount == 0)
         }
     }
 
@@ -279,6 +521,14 @@ public struct ParetoFrontierView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+
+                    if let suite = run.suiteName {
+                        Text(run.questionCount.map { "\(suite) · \($0) Qs" } ?? suite)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -319,7 +569,15 @@ public struct ParetoFrontierView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if let report = session.lastEvaluationReport {
-                    Text("\(report.variantName) · \(String(format: "%.1fs", report.durationSeconds))")
+                    let passedCount = report.outcomes.filter(\.passed).count
+                    Text("\(report.suiteName) · \(passedCount)/\(report.outcomes.count) passed · \(report.variantName) · \(String(format: "%.1fs", report.durationSeconds))")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text("\(document.evalSuiteSource.displayName) · \(activeQuestionCount) Qs")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -328,44 +586,54 @@ public struct ParetoFrontierView: View {
             }
 
             if let report = session.lastEvaluationReport {
-                VStack(spacing: 6) {
-                    ForEach(report.outcomes) { outcome in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Image(systemName: outcome.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundStyle(outcome.passed ? Color.teal : Color.orange)
-                                    .font(.caption)
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(report.outcomes) { outcome in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: outcome.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundStyle(outcome.passed ? Color.teal : Color.orange)
+                                        .font(.caption)
 
-                                Text(outcome.category)
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 82, alignment: .leading)
+                                    Text(outcome.category)
+                                        .font(.caption.weight(.semibold))
+                                        .frame(width: 82, alignment: .leading)
+                                        .lineLimit(1)
 
-                                Text("Exp: \(outcome.expected)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    Text("Exp: \(outcome.expected)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
 
-                                Spacer(minLength: 8)
+                                    Spacer(minLength: 8)
 
-                                Text(outcome.rationale)
+                                    Text(outcome.rationale)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Text(outcome.prompt)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                                    .lineLimit(2)
+                                    .padding(.leading, 22)
 
-                            Text(outcome.actualResponse)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .padding(.leading, 22)
+                                Text(outcome.actualResponse)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .padding(.leading, 22)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
                     }
                 }
+                .frame(maxHeight: 360)
             } else {
-                Text("Run Evaluate Candidate to inspect Reasoning, Arithmetic, Factual QA, Coding, and Logic scores.")
+                Text("Run Evaluate Candidate to inspect scores across \(activeQuestionCount) questions in \(document.evalSuiteSource.displayName).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)

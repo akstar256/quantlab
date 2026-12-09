@@ -54,20 +54,41 @@ struct QuantLabCoreTests {
         #expect(fourBitEstimate.estimatedWeightBytes < fp16Estimate.estimatedWeightBytes / 3)
     }
 
-    @Test("macOS YAML generator emits valid quantization_config with fused qkv_proj promotion and KV cache")
+    @Test("macOS YAML generator emits valid quantization_config with fused qkv_proj promotion and eager default for Mixed 4/8-bit")
     func macOSYAMLGeneration() {
         var recipe = CompressionRecipe.makePreset(.mixedFourEightBit, numLayers: 28)
+        #expect(recipe.executionMode == .eager)
+        #expect(recipe.kvCacheFormat == .none)
+        #expect(recipe.stages.first(where: { $0.kind == .kvCacheQuantization })?.isEnabled == false)
+
         // Set only qProj in layer 10 to FP16 — fused qkv_proj must promote to FP16.
         recipe.setFormat(.fp16, forLayer: 10, role: .qProj)
 
         let yaml = CoreAIOptYAMLGenerator.generateYAML(for: recipe, numLayers: 28)
         #expect(yaml.contains("quantization_config:"))
-        #expect(yaml.contains("execution_mode: graph"))
+        #expect(yaml.contains("execution_mode: eager"))
         #expect(yaml.contains("coreai_models.primitives.macos.sdpa.SDPA: null"))
         #expect(yaml.contains("self_attn\\.qkv_proj"))
-        #expect(yaml.contains("kv_cache_quant_configs:"))
-        #expect(yaml.contains("mutable_cache_update_and_fetch:"))
-        #expect(yaml.contains("coreai_models:\n  calibrate_activations: true"))
+        #expect(!yaml.contains("kv_cache_quant_configs:"))
+    }
+
+    @Test("macOS YAML generator emits kv_cache_quant_configs for explicit INT8 and FP8 KV-cache formats")
+    func macOSExplicitKVCacheYAMLGeneration() {
+        for kvFormat in [KVCacheQuantFormat.int8, .fp8] {
+            var recipe = CompressionRecipe.makePreset(.mixedFourEightBit, numLayers: 28)
+            recipe.executionMode = .graph
+            recipe.kvCacheFormat = kvFormat
+            if let kvIdx = recipe.stages.firstIndex(where: { $0.kind == .kvCacheQuantization }) {
+                recipe.stages[kvIdx].isEnabled = true
+            }
+
+            let yaml = CoreAIOptYAMLGenerator.generateYAML(for: recipe, numLayers: 28)
+            #expect(yaml.contains("execution_mode: graph"))
+            #expect(yaml.contains("kv_cache_quant_configs:"))
+            #expect(yaml.contains("mutable_cache_update_and_fetch:"))
+            #expect(yaml.contains("dtype: \(kvFormat.rawValue)"))
+            #expect(yaml.contains("coreai_models:\n  calibrate_activations: true"))
+        }
     }
 
     @Test("iOS YAML generator emits kmeans_palettization_config without coreai_models block")

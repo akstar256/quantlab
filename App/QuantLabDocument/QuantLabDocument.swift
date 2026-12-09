@@ -12,6 +12,9 @@ public struct QuantLabLayerSpecsPayload: Codable, Sendable, Equatable {
     public var candidateAssetPath: String?
     public var hfCheckpointPath: String?
     public var discoveredAssets: [ModelAssetDescriptor]
+    public var evalSuiteSource: EvalSuiteSource
+    public var customEvalItems: [EvalQuestionItem]
+    public var importedEvalItems: [EvalQuestionItem]
 
     public init(
         schemaVersion: Int = 1,
@@ -20,7 +23,10 @@ public struct QuantLabLayerSpecsPayload: Codable, Sendable, Equatable {
         baselineAssetPath: String?,
         candidateAssetPath: String?,
         hfCheckpointPath: String?,
-        discoveredAssets: [ModelAssetDescriptor]
+        discoveredAssets: [ModelAssetDescriptor],
+        evalSuiteSource: EvalSuiteSource = .builtIn15,
+        customEvalItems: [EvalQuestionItem] = [],
+        importedEvalItems: [EvalQuestionItem] = []
     ) {
         self.schemaVersion = schemaVersion
         self.architecture = architecture
@@ -29,6 +35,36 @@ public struct QuantLabLayerSpecsPayload: Codable, Sendable, Equatable {
         self.candidateAssetPath = candidateAssetPath
         self.hfCheckpointPath = hfCheckpointPath
         self.discoveredAssets = discoveredAssets
+        self.evalSuiteSource = evalSuiteSource
+        self.customEvalItems = customEvalItems
+        self.importedEvalItems = importedEvalItems
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case architecture
+        case recipe
+        case baselineAssetPath
+        case candidateAssetPath
+        case hfCheckpointPath
+        case discoveredAssets
+        case evalSuiteSource
+        case customEvalItems
+        case importedEvalItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.architecture = try container.decode(ModelArchitectureProfile.self, forKey: .architecture)
+        self.recipe = try container.decode(CompressionRecipe.self, forKey: .recipe)
+        self.baselineAssetPath = try container.decodeIfPresent(String.self, forKey: .baselineAssetPath)
+        self.candidateAssetPath = try container.decodeIfPresent(String.self, forKey: .candidateAssetPath)
+        self.hfCheckpointPath = try container.decodeIfPresent(String.self, forKey: .hfCheckpointPath)
+        self.discoveredAssets = try container.decodeIfPresent([ModelAssetDescriptor].self, forKey: .discoveredAssets) ?? []
+        self.evalSuiteSource = try container.decodeIfPresent(EvalSuiteSource.self, forKey: .evalSuiteSource) ?? .builtIn15
+        self.customEvalItems = try container.decodeIfPresent([EvalQuestionItem].self, forKey: .customEvalItems) ?? []
+        self.importedEvalItems = try container.decodeIfPresent([EvalQuestionItem].self, forKey: .importedEvalItems) ?? []
     }
 }
 
@@ -83,6 +119,9 @@ public final class QuantLabDocument: Document {
     public var candidateAssetPath: String?
     public var hfCheckpointPath: String?
     public var discoveredAssets: [ModelAssetDescriptor]
+    public var evalSuiteSource: EvalSuiteSource
+    public var customEvalItems: [EvalQuestionItem]
+    public var importedEvalItems: [EvalQuestionItem]
     public var weightReport: WeightInspectionReport?
     public var benchmarkRuns: [VariantBenchmarkRun]
     public var evalSummary: QuantLabEvalSummary
@@ -101,6 +140,9 @@ public final class QuantLabDocument: Document {
             : nil
         self.hfCheckpointPath = Self.detectCachedQwenCheckpointPath()
         self.discoveredAssets = []
+        self.evalSuiteSource = .builtIn15
+        self.customEvalItems = []
+        self.importedEvalItems = []
         self.weightReport = nil
         self.benchmarkRuns = []
         self.evalSummary = QuantLabEvalSummary()
@@ -131,6 +173,17 @@ public final class QuantLabDocument: Document {
         RecipeMemoryEstimate.estimate(recipe: recipe, architecture: architecture)
     }
 
+    public var activeEvalItems: [EvalQuestionItem] {
+        switch evalSuiteSource {
+        case .builtIn15:
+            return EvalQuestionItem.builtInSuite15
+        case .customEditor:
+            return customEvalItems
+        case .importedJSONL:
+            return importedEvalItems
+        }
+    }
+
     // MARK: - Document Protocol
 
     public func reader(configuration: sending ReadConfiguration) -> sending FileWrapperDocumentReader<QuantLabDocumentSnapshot> {
@@ -153,7 +206,10 @@ public final class QuantLabDocument: Document {
             baselineAssetPath: baselineAssetPath,
             candidateAssetPath: candidateAssetPath,
             hfCheckpointPath: hfCheckpointPath,
-            discoveredAssets: discoveredAssets
+            discoveredAssets: discoveredAssets,
+            evalSuiteSource: evalSuiteSource,
+            customEvalItems: customEvalItems,
+            importedEvalItems: importedEvalItems
         )
         return QuantLabDocumentSnapshot(
             payload: payload,
@@ -172,6 +228,9 @@ public final class QuantLabDocument: Document {
         candidateAssetPath = snapshot.payload.candidateAssetPath
         hfCheckpointPath = snapshot.payload.hfCheckpointPath
         discoveredAssets = snapshot.payload.discoveredAssets
+        evalSuiteSource = snapshot.payload.evalSuiteSource
+        customEvalItems = snapshot.payload.customEvalItems
+        importedEvalItems = snapshot.payload.importedEvalItems
         weightReport = snapshot.weightReport
         benchmarkRuns = snapshot.benchmarkRuns
         evalSummary = snapshot.evalSummary
@@ -189,7 +248,14 @@ public final class QuantLabDocument: Document {
         guard let specsData = children["layer-specs.json"]?.regularFileContents else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let payload = try decoder.decode(QuantLabLayerSpecsPayload.self, from: specsData)
+        let rawPayload = try decoder.decode(QuantLabLayerSpecsPayload.self, from: specsData)
+        var payload = rawPayload
+        if payload.customEvalItems.isEmpty,
+           let customData = children["custom-eval.jsonl"]?.regularFileContents,
+           let customText = String(data: customData, encoding: .utf8),
+           case .parsed(let parsedItems, _) = try EvalJSONLParser.parse(text: customText) {
+            payload.customEvalItems = parsedItems
+        }
 
         let weightReport: WeightInspectionReport? = try children["weight-stats.json"]?.regularFileContents.map {
             try decoder.decode(WeightInspectionReport.self, from: $0)
@@ -230,6 +296,13 @@ public final class QuantLabDocument: Document {
         let yamlWrapper = FileWrapper(regularFileWithContents: Data(snapshot.yamlText.utf8))
         yamlWrapper.preferredFilename = "recipe.yaml"
         directory.addFileWrapper(yamlWrapper)
+
+        if !snapshot.payload.customEvalItems.isEmpty {
+            let customJSONL = try EvalJSONLParser.encodeToJSONL(snapshot.payload.customEvalItems)
+            let customWrapper = FileWrapper(regularFileWithContents: Data(customJSONL.utf8))
+            customWrapper.preferredFilename = "custom-eval.jsonl"
+            directory.addFileWrapper(customWrapper)
+        }
 
         if let weightReport = snapshot.weightReport {
             let weightWrapper = FileWrapper(regularFileWithContents: try encoder.encode(weightReport))
@@ -388,12 +461,93 @@ public final class QuantLabDocument: Document {
     }
 
     @MainActor
+    public func setEvalSuiteSource(_ source: EvalSuiteSource, undoManager: UndoManager?) {
+        let old = evalSuiteSource
+        guard old != source else { return }
+        evalSuiteSource = source
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.setEvalSuiteSource(old, undoManager: undoManager)
+            }
+        }
+        undoManager?.setActionName("Select Eval Suite")
+    }
+
+    @MainActor
+    public func setCustomEvalItems(_ items: [EvalQuestionItem], undoManager: UndoManager?) {
+        let oldItems = customEvalItems
+        let oldSource = evalSuiteSource
+        customEvalItems = items
+        evalSuiteSource = .customEditor
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreCustomEvalState(items: oldItems, source: oldSource, undoManager: undoManager)
+            }
+        }
+        undoManager?.setActionName("Update Custom Test Set")
+    }
+
+    @MainActor
+    private func restoreCustomEvalState(
+        items: [EvalQuestionItem],
+        source: EvalSuiteSource,
+        undoManager: UndoManager?
+    ) {
+        let currentItems = customEvalItems
+        let currentSource = evalSuiteSource
+        customEvalItems = items
+        evalSuiteSource = source
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreCustomEvalState(items: currentItems, source: currentSource, undoManager: undoManager)
+            }
+        }
+    }
+
+    @MainActor
+    public func setImportedEvalSuite(
+        items: [EvalQuestionItem],
+        filePath: String,
+        fileName: String,
+        undoManager: UndoManager?
+    ) {
+        let oldItems = importedEvalItems
+        let oldSource = evalSuiteSource
+        importedEvalItems = items
+        evalSuiteSource = .importedJSONL(filePath: filePath, fileName: fileName)
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreImportedEvalState(items: oldItems, source: oldSource, undoManager: undoManager)
+            }
+        }
+        undoManager?.setActionName("Import JSONL Test Suite")
+    }
+
+    @MainActor
+    private func restoreImportedEvalState(
+        items: [EvalQuestionItem],
+        source: EvalSuiteSource,
+        undoManager: UndoManager?
+    ) {
+        let currentItems = importedEvalItems
+        let currentSource = evalSuiteSource
+        importedEvalItems = items
+        evalSuiteSource = source
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreImportedEvalState(items: currentItems, source: currentSource, undoManager: undoManager)
+            }
+        }
+    }
+
+    @MainActor
     public func addBenchmarkRun(_ run: VariantBenchmarkRun, undoManager: UndoManager?) {
         let oldRuns = benchmarkRuns
         let oldSummary = evalSummary
         if let existingIndex = benchmarkRuns.firstIndex(where: { existing in
             existing.aimodelPath == run.aimodelPath
                 && existing.variantName == run.variantName
+                && existing.suiteName == run.suiteName
                 && abs(existing.effectiveBitsPerWeight - run.effectiveBitsPerWeight) < 0.01
         }) {
             benchmarkRuns[existingIndex] = run
