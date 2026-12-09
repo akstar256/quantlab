@@ -209,6 +209,9 @@ QuantLabTests/                    # 44 Swift Testing cases across 8 test suites
 
 ---
 
+
+## Tech Stack
+
 <p align="left">
   <img src="docs/icons/swift-96x96_2x.png" alt="Swift" width="36" height="36" />&nbsp;&nbsp;
   <img src="docs/icons/swiftui-96x96_2x.png" alt="SwiftUI" width="36" height="36" />&nbsp;&nbsp;
@@ -216,8 +219,6 @@ QuantLabTests/                    # 44 Swift Testing cases across 8 test suites
   <img src="docs/icons/core-ai-96x96_2x.png" alt="Core AI" width="36" height="36" />&nbsp;&nbsp;
   <img src="docs/icons/foundationmodel-96x96_2x.png" alt="Foundation Models" width="36" height="36" />
 </p>
-
-## Tech Stack
 
 - **UI & Document Architecture:** Swift 6, SwiftUI (macOS 27 `DocumentGroup`, `Liquid Glass`, `@Observable`, `@Animatable`), Swift Charts
 - **GPU Visualization:** Metal & MetalKit (`QuantLabShaders.metal`, `OnboardingQuantShaders.metal`)
