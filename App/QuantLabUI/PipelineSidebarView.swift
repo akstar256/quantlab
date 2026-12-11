@@ -10,6 +10,7 @@ public struct PipelineSidebarView: View {
     @State private var importingCheckpoint = false
     @State private var importingBaselineAsset = false
     @State private var importingCandidateAsset = false
+    @State private var showingCheckpointInfo = false
 
     public init(document: QuantLabDocument, session: QuantLabSessionViewModel) {
         self.document = document
@@ -33,7 +34,7 @@ public struct PipelineSidebarView: View {
             Divider()
 
             MemoryPressureGaugeView(
-                estimate: document.memoryEstimate,
+                estimate: session.activeMemoryEstimate,
                 liveMemory: session.liveMemory
             )
             .padding(14)
@@ -46,7 +47,7 @@ public struct PipelineSidebarView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
-                document.hfCheckpointPath = url.path
+                session.selectCheckpointFolder(url)
             }
         }
         .fileImporter(
@@ -89,7 +90,7 @@ public struct PipelineSidebarView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Baseline (FP16)")
+                Text("Baseline (FP16 / BF16)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -147,10 +148,21 @@ public struct PipelineSidebarView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 5) {
                     Text("Weights Checkpoint")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Button("Model & Export Compatibility", systemImage: "info.circle") {
+                        showingCheckpointInfo.toggle()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
+                    .foregroundStyle(.secondary)
+                    .help("View model compatibility and export pre-flight checks")
+                    .popover(isPresented: $showingCheckpointInfo, arrowEdge: .trailing) {
+                        ModelCompatibilityInfoPopover(document: document, session: session)
+                    }
                     Spacer()
                     Button("Browse…") {
                         importingCheckpoint = true
@@ -252,6 +264,26 @@ public struct PipelineSidebarView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
+                Text("Compute Precision")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Compute Precision", selection: Binding(
+                    get: { document.recipe.computePrecision },
+                    set: { precision in
+                        var next = document.recipe
+                        next.computePrecision = precision
+                        document.applyRecipe(next, undoManager: undoManager, actionName: "Change Compute Precision")
+                    }
+                )) {
+                    ForEach(CoreAIComputePrecision.allCases) { precision in
+                        Text(precision.displayName).tag(precision)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Default Format")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -290,6 +322,36 @@ public struct PipelineSidebarView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Context Length")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Context Length", selection: Binding<Int?>(
+                    get: { document.recipe.maxContextLength },
+                    set: { maxCtx in
+                        var next = document.recipe
+                        next.maxContextLength = maxCtx
+                        document.applyRecipe(next, undoManager: undoManager, actionName: "Set Export Context Length")
+                    }
+                )) {
+                    Text("Model Default").tag(Int?.none)
+                    Text("4K (4096)").tag(Optional(4096))
+                    Text("8K (8192)").tag(Optional(8192))
+                    Text("16K (16384)").tag(Optional(16384))
+                    Text("32K (32768)").tag(Optional(32768))
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if document.recipe.maxContextLength == nil && isLongContextArchitecture {
+                    Text("Tip: Cap to 8K or 4K for faster exports & smaller KV cache on long-context models.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -374,9 +436,19 @@ public struct PipelineSidebarView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var isLongContextArchitecture: Bool {
+        let archLower = document.architecture.architectureName.lowercased()
+        let modelLower = document.architecture.modelID.lowercased()
+        if document.architecture.maxContextLength >= 65_536 {
+            return true
+        }
+        let longContextTokens = ["qwen3.5", "qwen3_5", "qwen3.6", "qwen3_6", "qwen3.8", "qwen3_8", "qwen3next", "gemma3", "gemma-3", "gemma_3", "phi-4", "phi4", "phi_4"]
+        return longContextTokens.contains { archLower.contains($0) || modelLower.contains($0) }
+    }
+
     private var checkpointDisplayLabel: String {
         guard let path = document.hfCheckpointPath else {
-            return "Not found (select Qwen3-0.6B folder…)"
+            return "Not found (select HF checkpoint folder…)"
         }
         return URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
             + "/…/" + URL(fileURLWithPath: path).lastPathComponent

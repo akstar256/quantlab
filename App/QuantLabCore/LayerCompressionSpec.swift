@@ -67,7 +67,7 @@ public enum QuantizationBitFormat: Codable, Sendable, Hashable, Identifiable {
 
     public var displayName: String {
         switch self {
-        case .fp16: "FP16"
+        case .fp16: "16-bit (Uncompressed)"
         case .int8: "INT8"
         case .int4PerBlock(let blockSize): "INT4 (b\(blockSize))"
         case .fp4: "FP4 (e2m1)"
@@ -144,6 +144,21 @@ public enum CoreAIExecutionMode: String, Codable, Sendable, CaseIterable, Identi
     case graph
 
     public var id: String { rawValue }
+}
+
+/// Model compute precision passed to `coreai_models.llm.export --compute-precision`.
+public enum CoreAIComputePrecision: String, Codable, Sendable, CaseIterable, Identifiable {
+    case float16 = "float16"
+    case bfloat16 = "bfloat16"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .float16: "FP16"
+        case .bfloat16: "BF16"
+        }
+    }
 }
 
 /// KV-cache precision mode for macOS graph-mode exports.
@@ -268,20 +283,24 @@ public struct LayerCompressionSpec: Codable, Sendable, Equatable, Identifiable {
 
 /// Named recipe presets matching coreai-models presets and research configurations.
 public enum RecipePresetKind: String, Codable, Sendable, CaseIterable, Identifiable {
-    case fourBitMac = "4bit_mac"
+    case baselineBF16 = "baseline_bf16"
+    case int8Mac = "int8_mac"
     case mixedFourEightBit = "mixed_4_8_bit"
-    case threeBitPalettized = "3bit_palettized"
+    case fourBitMac = "4bit_mac"
     case fp4Mac = "fp4_mac"
+    case threeBitPalettized = "3bit_palettized"
     case custom = "custom"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .fourBitMac: "4-bit Mac"
+        case .baselineBF16: "Baseline (BF16)"
+        case .int8Mac: "INT8 Mac"
         case .mixedFourEightBit: "Mixed 4/8-bit"
-        case .threeBitPalettized: "3-bit Palettized"
+        case .fourBitMac: "4-bit Mac"
         case .fp4Mac: "FP4 + 8-bit KV"
+        case .threeBitPalettized: "3-bit Palettized"
         case .custom: "Custom"
         }
     }
@@ -293,35 +312,101 @@ public struct CompressionRecipe: Codable, Sendable, Equatable {
     public var preset: RecipePresetKind
     public var targetPlatform: CompressionTargetPlatform
     public var executionMode: CoreAIExecutionMode
+    public var computePrecision: CoreAIComputePrecision
     public var defaultWeightFormat: QuantizationBitFormat
     public var embeddingFormat: QuantizationBitFormat
     public var kvCacheFormat: KVCacheQuantFormat
     public var excludedModuleTypes: Set<ExcludedModuleType>
     public var layerSpecs: [Int: LayerCompressionSpec]
     public var stages: [CompressionPipelineStage]
+    public var maxContextLength: Int?
+
+    public var isUncompressedBaseline: Bool {
+        guard defaultWeightFormat == .fp16 else { return false }
+        let allOverridesFP16 = layerSpecs.values.allSatisfy { spec in
+            spec.moduleFormats.values.allSatisfy { $0 == .fp16 }
+        }
+        guard allOverridesFP16 else { return false }
+
+        let kvEnabled = stages.first(where: { $0.kind == .kvCacheQuantization })?.isEnabled ?? false
+        let kvUncompressed = (kvCacheFormat == .none) || !kvEnabled
+        let actEnabled = stages.first(where: { $0.kind == .activationQuantization })?.isEnabled ?? false
+        return kvUncompressed && !actEnabled
+    }
 
     public init(
         name: String,
         preset: RecipePresetKind,
         targetPlatform: CompressionTargetPlatform,
         executionMode: CoreAIExecutionMode,
+        computePrecision: CoreAIComputePrecision = .float16,
         defaultWeightFormat: QuantizationBitFormat,
         embeddingFormat: QuantizationBitFormat,
         kvCacheFormat: KVCacheQuantFormat,
         excludedModuleTypes: Set<ExcludedModuleType>,
         layerSpecs: [Int: LayerCompressionSpec],
-        stages: [CompressionPipelineStage]
+        stages: [CompressionPipelineStage],
+        maxContextLength: Int? = nil
     ) {
         self.name = name
         self.preset = preset
         self.targetPlatform = targetPlatform
         self.executionMode = executionMode
+        self.computePrecision = computePrecision
         self.defaultWeightFormat = defaultWeightFormat
         self.embeddingFormat = embeddingFormat
         self.kvCacheFormat = kvCacheFormat
         self.excludedModuleTypes = excludedModuleTypes
         self.layerSpecs = layerSpecs
         self.stages = stages
+        self.maxContextLength = maxContextLength
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case preset
+        case targetPlatform
+        case executionMode
+        case computePrecision
+        case defaultWeightFormat
+        case embeddingFormat
+        case kvCacheFormat
+        case excludedModuleTypes
+        case layerSpecs
+        case stages
+        case maxContextLength
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.preset = try container.decode(RecipePresetKind.self, forKey: .preset)
+        self.targetPlatform = try container.decode(CompressionTargetPlatform.self, forKey: .targetPlatform)
+        self.executionMode = try container.decode(CoreAIExecutionMode.self, forKey: .executionMode)
+        self.computePrecision = try container.decodeIfPresent(CoreAIComputePrecision.self, forKey: .computePrecision) ?? .float16
+        self.defaultWeightFormat = try container.decode(QuantizationBitFormat.self, forKey: .defaultWeightFormat)
+        self.embeddingFormat = try container.decode(QuantizationBitFormat.self, forKey: .embeddingFormat)
+        self.kvCacheFormat = try container.decode(KVCacheQuantFormat.self, forKey: .kvCacheFormat)
+        self.excludedModuleTypes = try container.decode(Set<ExcludedModuleType>.self, forKey: .excludedModuleTypes)
+        self.layerSpecs = try container.decode([Int: LayerCompressionSpec].self, forKey: .layerSpecs)
+        self.stages = try container.decode([CompressionPipelineStage].self, forKey: .stages)
+        self.maxContextLength = try container.decodeIfPresent(Int.self, forKey: .maxContextLength)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(preset, forKey: .preset)
+        try container.encode(targetPlatform, forKey: .targetPlatform)
+        try container.encode(executionMode, forKey: .executionMode)
+        try container.encode(computePrecision, forKey: .computePrecision)
+        try container.encode(defaultWeightFormat, forKey: .defaultWeightFormat)
+        try container.encode(embeddingFormat, forKey: .embeddingFormat)
+        try container.encode(kvCacheFormat, forKey: .kvCacheFormat)
+        try container.encode(excludedModuleTypes, forKey: .excludedModuleTypes)
+        try container.encode(layerSpecs, forKey: .layerSpecs)
+        try container.encode(stages, forKey: .stages)
+        try container.encodeIfPresent(maxContextLength, forKey: .maxContextLength)
     }
 
     public func format(forLayer layerIndex: Int, role: TransformerModuleRole) -> QuantizationBitFormat {
@@ -350,6 +435,43 @@ public struct CompressionRecipe: Codable, Sendable, Equatable {
         numLayers: Int = 28
     ) -> CompressionRecipe {
         switch preset {
+        case .baselineBF16:
+            let stages: [CompressionPipelineStage] = [
+                CompressionPipelineStage(kind: .outlierProtection, isEnabled: false),
+                CompressionPipelineStage(kind: .weightCompression, isEnabled: false),
+                CompressionPipelineStage(kind: .kvCacheQuantization, isEnabled: false),
+                CompressionPipelineStage(kind: .activationQuantization, isEnabled: false),
+                CompressionPipelineStage(kind: .aotCompile, isEnabled: true),
+            ]
+            return CompressionRecipe(
+                name: "Uncompressed Baseline (BF16)",
+                preset: .baselineBF16,
+                targetPlatform: .macOS,
+                executionMode: .eager,
+                computePrecision: .bfloat16,
+                defaultWeightFormat: .fp16,
+                embeddingFormat: .fp16,
+                kvCacheFormat: .none,
+                excludedModuleTypes: [.sdpa, .rmsNorm, .rope, .embeddings],
+                layerSpecs: [:],
+                stages: stages
+            )
+
+        case .int8Mac:
+            return CompressionRecipe(
+                name: "INT8 Mac (Per-Channel)",
+                preset: .int8Mac,
+                targetPlatform: .macOS,
+                executionMode: .eager,
+                computePrecision: .float16,
+                defaultWeightFormat: .int8,
+                embeddingFormat: .int8,
+                kvCacheFormat: .none,
+                excludedModuleTypes: [.sdpa, .rmsNorm, .rope],
+                layerSpecs: [:],
+                stages: CompressionPipelineStage.defaultStages
+            )
+
         case .fourBitMac:
             return CompressionRecipe(
                 name: "Qwen3 4-bit Mac (Block 32)",
@@ -469,6 +591,10 @@ public struct RecipeMemoryEstimate: Codable, Sendable, Equatable {
         return Double(estimatedTotalRuntimeBytes) / Double(memoryBudgetBytes)
     }
 
+    public var memoryBudgetGB: Int {
+        max(1, Int((Double(memoryBudgetBytes) / 1_073_741_824.0).rounded()))
+    }
+
     public var fitsBudget: Bool {
         estimatedTotalRuntimeBytes <= memoryBudgetBytes
     }
@@ -476,9 +602,10 @@ public struct RecipeMemoryEstimate: Codable, Sendable, Equatable {
     public static func estimate(
         recipe: CompressionRecipe,
         architecture: ModelArchitectureProfile,
-        contextLength: Int = 2048,
-        unifiedMemoryBudgetBytes: Int64 = 24 * 1_073_741_824
+        contextLength: Int? = nil,
+        unifiedMemoryBudgetBytes: Int64 = Int64(ProcessInfo.processInfo.physicalMemory)
     ) -> RecipeMemoryEstimate {
+        let effectiveContextLength = max(1, contextLength ?? recipe.maxContextLength ?? 2048)
         var totalBits: Double = 0
         var totalParams = 0
 
@@ -503,14 +630,14 @@ public struct RecipeMemoryEstimate: Codable, Sendable, Equatable {
         let weightBytes = Int64((totalBits / 8.0).rounded())
         let fp16Bytes = Int64(totalParams) * 2
 
-        // KV Cache: 2 (K & V) * numLayers * numKVHeads * headDim * contextLength * bytesPerElement
+        // KV Cache: 2 (K & V) * numLayers * numKVHeads * headDim * effectiveContextLength * bytesPerElement
         let kvEnabled = recipe.stages.first(where: { $0.kind == .kvCacheQuantization })?.isEnabled ?? false
         let kvFormat = kvEnabled ? recipe.kvCacheFormat : .none
-        let kvElements = 2 * architecture.numLayers * architecture.numKVHeads * architecture.headDim * contextLength
+        let kvElements = 2 * architecture.numLayers * architecture.numKVHeads * architecture.headDim * effectiveContextLength
         let kvBytes = Int64((Double(kvElements) * kvFormat.bytesPerElement).rounded())
 
-        // Metal activation buffers & graph scratch (~180 MB for 0.6B-class models)
-        let scratchBytes: Int64 = 180 * 1_048_576
+        // Metal activation buffers & graph scratch scales with model size (~8% of FP16 baseline, floor 180 MB)
+        let scratchBytes: Int64 = max(180 * 1_048_576, Int64(Double(fp16Bytes) * 0.08))
 
         return RecipeMemoryEstimate(
             effectiveBitsPerWeight: effectiveBPW,

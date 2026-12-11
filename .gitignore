@@ -41,3 +41,7 @@ build-*/
 # A project or workspace named like a build directory
 !*.xcodeproj/
 !*.xcworkspace/
+
+# Python
+__pycache__/
+*.pyc

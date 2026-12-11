@@ -32,7 +32,7 @@ public struct LogitDiffArenaView: View {
 
             HStack(spacing: 12) {
                 outputColumn(
-                    title: "FP16 Baseline",
+                    title: baselineColumnTitle,
                     subtitle: session.baselineAssetDescriptor?.displayName ?? "Reference",
                     text: session.baselineStreamText,
                     prefillMs: session.lastDiffResult?.baselinePrefillMs,
@@ -55,10 +55,36 @@ public struct LogitDiffArenaView: View {
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
+    private var baselineColumnTitle: String {
+        Self.baselineColumnTitle(
+            compressionLabel: session.baselineAssetDescriptor?.compressionLabel,
+            displayName: session.baselineAssetDescriptor?.displayName,
+            bundlePath: session.baselineAssetDescriptor?.bundleDirectoryPath ?? document.baselineAssetPath
+        )
+    }
+
+    public static func baselineColumnTitle(
+        compressionLabel: String?,
+        displayName: String?,
+        bundlePath: String?
+    ) -> String {
+        let dirComponent = bundlePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let candidates = [compressionLabel, displayName, dirComponent]
+            .compactMap { $0?.lowercased() }
+
+        if candidates.contains(where: { $0.contains("bf16") || $0.contains("bfloat16") }) {
+            return "BF16 Baseline"
+        }
+        if candidates.contains(where: { $0.contains("fp16") || $0.contains("float16") }) {
+            return "FP16 Baseline"
+        }
+        return "Baseline"
+    }
+
     private var promptBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                TextField("Prompt for live FP16 vs Compressed comparison…", text: $session.promptText)
+                TextField("Prompt for live Baseline vs Compressed comparison…", text: $session.promptText)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 160, maxWidth: .infinity)
                     .disabled(session.isRunningLogitDiff)

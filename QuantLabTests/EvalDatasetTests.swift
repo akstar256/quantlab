@@ -74,6 +74,24 @@ struct EvalDatasetTests {
         #expect(unclosedRationale.contains("Truncated inside <think>"))
         #expect(QuantEvaluationsRunner.stripThinking(unclosedThink).isEmpty)
 
+        // Gemma-style <thought>...</thought> and <|thought|>...<|/thought|> blocks
+        let gemmaThoughtClosed = "<thought>Let's calculate 2^48 / 2 = 2^47.</thought>The answer is 47."
+        let closedStatus = QuantEvaluationsRunner.stripThinkingWithStatus(gemmaThoughtClosed)
+        #expect(!closedStatus.truncatedInThinking)
+        #expect(closedStatus.cleaned == "The answer is 47.")
+        #expect(QuantEvaluationsRunner.grade(item: lilyPad, response: gemmaThoughtClosed).passed)
+
+        let gemmaPipeThoughtClosed = "<|thought|>Step 1: 48 - 1 = 47.<|/thought|>47"
+        let pipeClosedStatus = QuantEvaluationsRunner.stripThinkingWithStatus(gemmaPipeThoughtClosed)
+        #expect(!pipeClosedStatus.truncatedInThinking)
+        #expect(pipeClosedStatus.cleaned == "47")
+        #expect(QuantEvaluationsRunner.grade(item: lilyPad, response: gemmaPipeThoughtClosed).passed)
+
+        let gemmaPipeThoughtUnclosed = "<|thought|>Still thinking about 47 or 48 without closing..."
+        let pipeUnclosedStatus = QuantEvaluationsRunner.stripThinkingWithStatus(gemmaPipeThoughtUnclosed)
+        #expect(pipeUnclosedStatus.truncatedInThinking)
+        #expect(pipeUnclosedStatus.cleaned.isEmpty)
+
         // Per-sample generation error sentinel must produce a clear failure rationale
         let (errPassed, errRationale) = QuantEvaluationsRunner.grade(
             item: lilyPad,
@@ -270,5 +288,80 @@ struct EvalDatasetTests {
         #expect(reloaded.payload.evalSuiteSource == .customEditor)
         #expect(reloaded.payload.customEvalItems.count == 1)
         #expect(reloaded.payload.customEvalItems.first?.prompt == "2 + 3?")
+    }
+
+    @Test("QuantEvaluationReport tracks think-loop truncation rate, non-truncated accuracy, and decodes legacy JSON")
+    func truncationMetricsAndLegacyOutcomeDecoding() throws {
+        let outcomes = [
+            EvaluationTaskOutcome(
+                category: "Reasoning",
+                prompt: "P1",
+                expected: "5",
+                actualResponse: "[Truncated inside <think>]",
+                passed: false,
+                rationale: "Truncated inside <think> (hit token limit)",
+                wasTruncatedInThinking: true
+            ),
+            EvaluationTaskOutcome(
+                category: "Arithmetic",
+                prompt: "P2",
+                expected: "42",
+                actualResponse: "42",
+                passed: true,
+                rationale: "Exact match",
+                wasTruncatedInThinking: false
+            ),
+            EvaluationTaskOutcome(
+                category: "Logic",
+                prompt: "P3",
+                expected: "No",
+                actualResponse: "Yes",
+                passed: false,
+                rationale: "Expected No",
+                wasTruncatedInThinking: false
+            ),
+        ]
+
+        let report = QuantEvaluationReport(
+            variantName: "qwen3_4bit",
+            modelPath: "/tmp/q4.aimodel",
+            suiteName: "Built-in",
+            accuracyScore: 1.0 / 3.0,
+            durationSeconds: 12.0,
+            groupedSummary: "",
+            outcomes: outcomes
+        )
+        #expect(report.truncatedCount == 1)
+        #expect(abs(report.truncationRate - (1.0 / 3.0)) < 1e-9)
+        let nonTruncAcc = try #require(report.nonTruncatedAccuracy)
+        #expect(abs(nonTruncAcc - 0.5) < 1e-9)
+
+        let allTruncated = QuantEvaluationReport(
+            variantName: "qwen3_2bit",
+            modelPath: "/tmp/q2.aimodel",
+            accuracyScore: 0.0,
+            durationSeconds: 4.0,
+            groupedSummary: "",
+            outcomes: [outcomes[0]]
+        )
+        #expect(allTruncated.truncatedCount == 1)
+        #expect(abs(allTruncated.truncationRate - 1.0) < 1e-9)
+        #expect(allTruncated.nonTruncatedAccuracy == nil)
+
+        // Legacy EvaluationTaskOutcome JSON missing id & wasTruncatedInThinking
+        let legacyOutcomeJSON = """
+        {"category":"Math","prompt":"1+1","expected":"2","actualResponse":"2","passed":true,"rationale":"ok"}
+        """
+        let decodedOutcome = try JSONDecoder().decode(EvaluationTaskOutcome.self, from: Data(legacyOutcomeJSON.utf8))
+        #expect(decodedOutcome.wasTruncatedInThinking == false)
+        #expect(decodedOutcome.passed)
+
+        // Legacy VariantBenchmarkRun JSON missing suiteName, questionCount, truncatedCount
+        let legacyRunJSON = """
+        {"id":"00000000-0000-0000-0000-000000000001","variantName":"fp16","aimodelPath":"/tmp/fp16","timestamp":0,"effectiveBitsPerWeight":16.0,"diskSizeGB":1.1,"prefillLatencyMs":20.0,"decodeTokensPerSecond":80.0,"peakUnifiedMemoryMB":1200.0}
+        """
+        let decodedRun = try JSONDecoder().decode(VariantBenchmarkRun.self, from: Data(legacyRunJSON.utf8))
+        #expect(decodedRun.truncatedCount == nil)
+        #expect(decodedRun.suiteName == nil)
     }
 }

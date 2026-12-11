@@ -132,6 +132,7 @@ public struct EvaluationTaskOutcome: Codable, Sendable, Equatable, Identifiable 
     public var actualResponse: String
     public var passed: Bool
     public var rationale: String
+    public var wasTruncatedInThinking: Bool
 
     public init(
         id: UUID = UUID(),
@@ -140,7 +141,8 @@ public struct EvaluationTaskOutcome: Codable, Sendable, Equatable, Identifiable 
         expected: String,
         actualResponse: String,
         passed: Bool,
-        rationale: String
+        rationale: String,
+        wasTruncatedInThinking: Bool = false
     ) {
         self.id = id
         self.category = category
@@ -149,10 +151,11 @@ public struct EvaluationTaskOutcome: Codable, Sendable, Equatable, Identifiable 
         self.actualResponse = actualResponse
         self.passed = passed
         self.rationale = rationale
+        self.wasTruncatedInThinking = wasTruncatedInThinking
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, category, prompt, expected, actualResponse, passed, rationale
+        case id, category, prompt, expected, actualResponse, passed, rationale, wasTruncatedInThinking
     }
 
     public init(from decoder: Decoder) throws {
@@ -164,6 +167,7 @@ public struct EvaluationTaskOutcome: Codable, Sendable, Equatable, Identifiable 
         self.actualResponse = try container.decode(String.self, forKey: .actualResponse)
         self.passed = try container.decode(Bool.self, forKey: .passed)
         self.rationale = try container.decode(String.self, forKey: .rationale)
+        self.wasTruncatedInThinking = (try? container.decodeIfPresent(Bool.self, forKey: .wasTruncatedInThinking)) ?? false
     }
 }
 
@@ -177,6 +181,21 @@ public struct QuantEvaluationReport: Codable, Sendable, Equatable {
     public var durationSeconds: Double
     public var groupedSummary: String
     public var outcomes: [EvaluationTaskOutcome]
+
+    public var truncatedCount: Int {
+        outcomes.filter(\.wasTruncatedInThinking).count
+    }
+
+    public var truncationRate: Double {
+        outcomes.isEmpty ? 0.0 : Double(truncatedCount) / Double(outcomes.count)
+    }
+
+    public var nonTruncatedAccuracy: Double? {
+        let nonTruncated = outcomes.filter { !$0.wasTruncatedInThinking }
+        guard !nonTruncated.isEmpty else { return nil }
+        let passed = nonTruncated.filter(\.passed).count
+        return Double(passed) / Double(nonTruncated.count)
+    }
 
     public init(
         variantName: String,
@@ -255,7 +274,7 @@ public actor QuantEvaluationsRunner {
             try Task.checkCancellation()
 
             let modelURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
-            let languageModel = try await CoreAILanguageModel(resourcesAt: modelURL, mode: .eager)
+            let languageModel = try await CoreAILanguageModel(resourcesAt: modelURL)
             let evaluation = QuantLabSuiteEvaluation(languageModel: languageModel, items: items)
 
             let durationSeconds: Double
@@ -285,14 +304,18 @@ public actor QuantEvaluationsRunner {
                 let text = idx < responseTexts.count ? responseTexts[idx] : ""
                 let (passed, rationale) = Self.grade(item: evalItem, response: text)
                 let displayResponse: String
+                let wasTruncatedInThinking: Bool
                 if text.hasPrefix(Self.generationErrorPrefix) {
                     displayResponse = ""
+                    wasTruncatedInThinking = false
                 } else {
                     let (cleaned, truncated) = Self.stripThinkingWithStatus(text)
                     if truncated && cleaned.isEmpty {
                         displayResponse = "[Truncated inside <think>]"
+                        wasTruncatedInThinking = true
                     } else {
                         displayResponse = cleaned
+                        wasTruncatedInThinking = false
                     }
                 }
                 outcomes.append(
@@ -302,12 +325,14 @@ public actor QuantEvaluationsRunner {
                         expected: evalItem.expected,
                         actualResponse: displayResponse,
                         passed: passed,
-                        rationale: rationale
+                        rationale: rationale,
+                        wasTruncatedInThinking: wasTruncatedInThinking
                     )
                 )
             }
 
             let passedCount = outcomes.filter(\.passed).count
+            let truncatedCount = outcomes.filter(\.wasTruncatedInThinking).count
             let accuracyScore = outcomes.isEmpty ? 0.0 : Double(passedCount) / Double(outcomes.count)
             let summaryText = "\(passedCount)/\(outcomes.count) passed • \(String(format: "%.0f%%", accuracyScore * 100))"
 
@@ -334,7 +359,8 @@ public actor QuantEvaluationsRunner {
                 evaluationScore: accuracyScore,
                 evaluationSummary: summaryText,
                 suiteName: suiteName,
-                questionCount: items.count
+                questionCount: items.count,
+                truncatedCount: truncatedCount
             )
 
             return (report, run)
@@ -416,15 +442,28 @@ public actor QuantEvaluationsRunner {
 
     static func stripThinkingWithStatus(_ text: String) -> (cleaned: String, truncatedInThinking: Bool) {
         var result = text
-        while let open = result.range(of: "<think>", options: .caseInsensitive),
-              let close = result.range(of: "</think>", options: .caseInsensitive, range: open.upperBound..<result.endIndex) {
-            result.removeSubrange(open.lowerBound..<close.upperBound)
+        let tagPairs: [(open: String, close: String)] = [
+            ("<think>", "</think>"),
+            ("<thought>", "</thought>"),
+            ("<|thought|>", "<|/thought|>"),
+        ]
+
+        for (openTag, closeTag) in tagPairs {
+            while let open = result.range(of: openTag, options: .caseInsensitive),
+                  let close = result.range(of: closeTag, options: .caseInsensitive, range: open.upperBound..<result.endIndex) {
+                result.removeSubrange(open.lowerBound..<close.upperBound)
+            }
         }
+
         var truncatedInThinking = false
-        if let unclosedOpen = result.range(of: "<think>", options: .caseInsensitive) {
-            result.removeSubrange(unclosedOpen.lowerBound..<result.endIndex)
+        let openingTags = tagPairs.map(\.open)
+        if let earliestOpen = openingTags
+            .compactMap({ result.range(of: $0, options: .caseInsensitive) })
+            .min(by: { $0.lowerBound < $1.lowerBound }) {
+            result.removeSubrange(earliestOpen.lowerBound..<result.endIndex)
             truncatedInThinking = true
         }
+
         return (result.trimmingCharacters(in: .whitespacesAndNewlines), truncatedInThinking)
     }
 
@@ -738,7 +777,7 @@ private actor EvaluationSerialGate {
 
         try Task.checkCancellation()
 
-        let options = GenerationOptions(maximumResponseTokens: 2048)
+        let options = GenerationOptions(samplingMode: .greedy, temperature: 0.0, maximumResponseTokens: 2048)
         let session = LanguageModelSession(model: model, instructions: instructions)
         session.transcriptErrorHandlingPolicy = .preserveTranscript
         var latestContent = ""

@@ -3,16 +3,47 @@ import Foundation
 /// Deterministic generator producing valid `coreai.llm.export` compression YAML configs.
 public enum CoreAIOptYAMLGenerator {
 
+    /// Returns true when the architecture or Hugging Face model ID uses hybrid Gated DeltaNet (`linear_attn`) layers.
+    public static func isHybridLinearAttentionArchitecture(
+        architectureName: String = "",
+        modelID: String = ""
+    ) -> Bool {
+        let combined = "\(architectureName) \(modelID)".lowercased()
+        return combined.contains("qwen3_5")
+            || combined.contains("qwen3.5")
+            || combined.contains("qwen3_6")
+            || combined.contains("qwen3.6")
+            || combined.contains("qwen3_8")
+            || combined.contains("qwen3.8")
+            || combined.contains("qwen3next")
+            || combined.contains("qwen3_next")
+    }
+
     /// Generates YAML text matching `coreai_models.llm.export._load_compression_config_object`.
     public static func generateYAML(
         for recipe: CompressionRecipe,
-        numLayers: Int
+        numLayers: Int,
+        architectureName: String = "",
+        modelID: String = "",
+        isHybridLinearAttention: Bool = false
     ) -> String {
+        let isHybrid = isHybridLinearAttention || isHybridLinearAttentionArchitecture(
+            architectureName: architectureName,
+            modelID: modelID
+        )
         switch recipe.targetPlatform {
         case .macOS:
-            return generateMacOSQuantizationYAML(recipe: recipe, numLayers: numLayers)
+            return generateMacOSQuantizationYAML(
+                recipe: recipe,
+                numLayers: numLayers,
+                isHybridLinearAttention: isHybrid
+            )
         case .iOS:
-            return generateIOSPalettizationYAML(recipe: recipe, numLayers: numLayers)
+            return generateIOSPalettizationYAML(
+                recipe: recipe,
+                numLayers: numLayers,
+                isHybridLinearAttention: isHybrid
+            )
         }
     }
 
@@ -20,7 +51,8 @@ public enum CoreAIOptYAMLGenerator {
 
     private static func generateMacOSQuantizationYAML(
         recipe: CompressionRecipe,
-        numLayers: Int
+        numLayers: Int,
+        isHybridLinearAttention: Bool
     ) -> String {
         let kvEnabled = recipe.stages.first(where: { $0.kind == .kvCacheQuantization })?.isEnabled ?? false
         let kvActive = kvEnabled && recipe.kvCacheFormat != .none
@@ -82,9 +114,19 @@ public enum CoreAIOptYAMLGenerator {
         }
 
         // Per-layer / per-module overrides grouped deterministically
-        let groupedOverrides = collectMacOSOverrides(recipe: recipe, numLayers: numLayers)
-        if !groupedOverrides.isEmpty {
+        let groupedOverrides = collectMacOSOverrides(
+            recipe: recipe,
+            numLayers: numLayers,
+            isHybridLinearAttention: isHybridLinearAttention
+        )
+        if isHybridLinearAttention || !groupedOverrides.isEmpty {
             lines.append("  module_name_configs:")
+            if isHybridLinearAttention {
+                lines.append("    '.*linear_attn\\.(in_proj_a|in_proj_b|conv1d).*':")
+                lines.append("      op_state_spec: null")
+                lines.append("      op_input_spec: null")
+                lines.append("      op_output_spec: null")
+            }
             for entry in groupedOverrides {
                 lines.append("    '\(entry.regex)':")
                 if entry.format == .fp16 {
@@ -122,10 +164,11 @@ public enum CoreAIOptYAMLGenerator {
         var format: QuantizationBitFormat
     }
 
-    /// Groups layer overrides on macOS (accounting for fused `self_attn.qkv_proj`).
+    /// Groups layer overrides on macOS (accounting for fused `self_attn.qkv_proj` and hybrid `linear_attn`).
     private static func collectMacOSOverrides(
         recipe: CompressionRecipe,
-        numLayers: Int
+        numLayers: Int,
+        isHybridLinearAttention: Bool = false
     ) -> [OverrideGroup] {
         // Map (format, macOSModuleName) -> sorted [layerIndex]
         var buckets: [QuantizationBitFormat: [String: Set<Int>]] = [:]
@@ -140,11 +183,24 @@ public enum CoreAIOptYAMLGenerator {
                 buckets[fusedFormat, default: [:]]["self_attn.qkv_proj", default: []].insert(layerIndex)
             }
 
-            let individualRoles: [TransformerModuleRole] = [.oProj, .gateProj, .upProj, .downProj]
-            for role in individualRoles {
+            // Also emit unfused per-role paths (including self_attn.q_proj / k_proj / v_proj) for non-fused architectures,
+            // and hybrid Gated DeltaNet (`linear_attn`) mappings when targeting Qwen3.5/3.6/3.8/Next.
+            for role in TransformerModuleRole.allCases {
                 let format = recipe.format(forLayer: layerIndex, role: role)
                 if format != recipe.defaultWeightFormat {
-                    buckets[format, default: [:]][role.macOSModuleName, default: []].insert(layerIndex)
+                    buckets[format, default: [:]][role.iOSModulePath, default: []].insert(layerIndex)
+                    if isHybridLinearAttention {
+                        switch role {
+                        case .qProj:
+                            buckets[format, default: [:]]["linear_attn.in_proj_qkv", default: []].insert(layerIndex)
+                        case .kProj:
+                            buckets[format, default: [:]]["linear_attn.in_proj_z", default: []].insert(layerIndex)
+                        case .oProj:
+                            buckets[format, default: [:]]["linear_attn.out_proj", default: []].insert(layerIndex)
+                        case .vProj, .gateProj, .upProj, .downProj:
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -225,7 +281,8 @@ public enum CoreAIOptYAMLGenerator {
 
     private static func generateIOSPalettizationYAML(
         recipe: CompressionRecipe,
-        numLayers: Int
+        numLayers: Int,
+        isHybridLinearAttention: Bool
     ) -> String {
         let defaultBits: Int
         let defaultGroup: Int
@@ -266,12 +323,28 @@ public enum CoreAIOptYAMLGenerator {
                 let format = recipe.format(forLayer: layerIndex, role: role)
                 if format != recipe.defaultWeightFormat {
                     buckets[format, default: [:]][role.iOSModulePath, default: []].insert(layerIndex)
+                    if isHybridLinearAttention {
+                        switch role {
+                        case .qProj:
+                            buckets[format, default: [:]]["linear_attn.in_proj_qkv", default: []].insert(layerIndex)
+                        case .kProj:
+                            buckets[format, default: [:]]["linear_attn.in_proj_z", default: []].insert(layerIndex)
+                        case .oProj:
+                            buckets[format, default: [:]]["linear_attn.out_proj", default: []].insert(layerIndex)
+                        case .vProj, .gateProj, .upProj, .downProj:
+                            break
+                        }
+                    }
                 }
             }
         }
 
-        if !buckets.isEmpty {
+        if isHybridLinearAttention || !buckets.isEmpty {
             lines.append("  module_name_configs:")
+            if isHybridLinearAttention {
+                lines.append("    '.*linear_attn\\.(in_proj_a|in_proj_b|conv1d).*':")
+                lines.append("      op_state_spec: null")
+            }
             for format in buckets.keys.sorted(by: { $0.id < $1.id }) {
                 guard let moduleMap = buckets[format] else { continue }
                 var layersToModules: [[Int]: [String]] = [:]

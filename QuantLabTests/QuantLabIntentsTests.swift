@@ -48,19 +48,41 @@ struct QuantLabIntentsTests {
         let macYAMLURL = tempDir.appendingPathComponent("macos_mixed.yaml")
         try macYAML.write(to: macYAMLURL, atomically: true, encoding: .utf8)
 
+        let macHybridYAML = CoreAIOptYAMLGenerator.generateYAML(
+            for: macRecipe,
+            numLayers: 24,
+            architectureName: "Qwen3_5ForConditionalGeneration",
+            modelID: "Qwen/Qwen3.5-4B"
+        )
+        let macHybridURL = tempDir.appendingPathComponent("macos_qwen3_5.yaml")
+        try macHybridYAML.write(to: macHybridURL, atomically: true, encoding: .utf8)
+
         let iosRecipe = CompressionRecipe.makePreset(.threeBitPalettized, numLayers: 28)
         let iosYAML = CoreAIOptYAMLGenerator.generateYAML(for: iosRecipe, numLayers: 28)
         let iosYAMLURL = tempDir.appendingPathComponent("ios_pal.yaml")
         try iosYAML.write(to: iosYAMLURL, atomically: true, encoding: .utf8)
 
+        let iosHybridYAML = CoreAIOptYAMLGenerator.generateYAML(
+            for: iosRecipe,
+            numLayers: 24,
+            architectureName: "Qwen3_5ForConditionalGeneration",
+            modelID: "Qwen/Qwen3.5-4B"
+        )
+        let iosHybridURL = tempDir.appendingPathComponent("ios_qwen3_5.yaml")
+        try iosHybridYAML.write(to: iosHybridURL, atomically: true, encoding: .utf8)
+
         let pythonCheck = """
         from pathlib import Path
         from coreai_models.llm.export import _load_compression_config_object
         mac_cfg = _load_compression_config_object(Path("\(macYAMLURL.path)"), "macOS")
+        mac_hybrid_cfg = _load_compression_config_object(Path("\(macHybridURL.path)"), "macOS")
         ios_cfg = _load_compression_config_object(Path("\(iosYAMLURL.path)"), "iOS")
+        ios_hybrid_cfg = _load_compression_config_object(Path("\(iosHybridURL.path)"), "iOS")
         assert mac_cfg is not None
+        assert mac_hybrid_cfg is not None
         assert ios_cfg is not None
-        print("OK", type(mac_cfg).__name__, type(ios_cfg).__name__)
+        assert ios_hybrid_cfg is not None
+        print("OK", type(mac_cfg).__name__, type(mac_hybrid_cfg).__name__, type(ios_cfg).__name__, type(ios_hybrid_cfg).__name__)
         """
 
         let uvPath = FileManager.default.fileExists(atPath: "/opt/homebrew/bin/uv")

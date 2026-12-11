@@ -104,6 +104,7 @@ public actor CompressionExportWorker {
     public func exportRecipe(
         _ recipe: CompressionRecipe,
         architecture: ModelArchitectureProfile,
+        checkpointPath: String? = nil,
         outputName: String,
         outputDirectory: String = QuantLabDocument.defaultExportsDirectory,
         runAOTCompile: Bool = true
@@ -113,31 +114,59 @@ public actor CompressionExportWorker {
                 do {
                     try Task.checkCancellation()
                     continuation.yield(.stageChanged(.preparingYAML, progress: 0.05))
-                    let yaml = CoreAIOptYAMLGenerator.generateYAML(for: recipe, numLayers: architecture.numLayers)
-                    let tempDir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("QuantLabExports", isDirectory: true)
-                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    let uvPath = Self.resolveUVPath()
+                    let platformArg = recipe.targetPlatform == .macOS ? "macOS" : "iOS"
                     let sanitizedName = outputName
                         .replacingOccurrences(of: " ", with: "_")
                         .replacingOccurrences(of: "/", with: "_")
-                    let yamlURL = tempDir.appendingPathComponent("\(sanitizedName).yaml")
-                    try yaml.write(to: yamlURL, atomically: true, encoding: .utf8)
-                    continuation.yield(.logLine("Wrote recipe YAML to \(yamlURL.path)"))
 
-                    let uvPath = Self.resolveUVPath()
-                    let platformArg = recipe.targetPlatform == .macOS ? "macOS" : "iOS"
+                    let modelSourceArg: String = {
+                        if architecture.modelID.contains("/") {
+                            return architecture.modelID
+                        }
+                        if let checkpointPath, !checkpointPath.isEmpty {
+                            return checkpointPath
+                        }
+                        return architecture.modelID
+                    }()
 
-                    let args = [
+                    var args: [String] = [
                         "run", "python", "-m", "coreai_models.llm.export",
-                        architecture.modelID,
+                        modelSourceArg,
                         "--platform", platformArg,
-                        "--compression-config", yamlURL.path,
+                    ]
+
+                    if recipe.isUncompressedBaseline {
+                        continuation.yield(.logLine("Exporting uncompressed \(recipe.computePrecision.displayName) baseline (--compression none)"))
+                        args.append(contentsOf: ["--compression", "none"])
+                    } else {
+                        let yaml = CoreAIOptYAMLGenerator.generateYAML(
+                            for: recipe,
+                            numLayers: architecture.numLayers,
+                            architectureName: architecture.architectureName,
+                            modelID: architecture.modelID
+                        )
+                        let tempDir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("QuantLabExports", isDirectory: true)
+                        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        let yamlURL = tempDir.appendingPathComponent("\(sanitizedName).yaml")
+                        try yaml.write(to: yamlURL, atomically: true, encoding: .utf8)
+                        continuation.yield(.logLine("Wrote recipe YAML to \(yamlURL.path)"))
+                        args.append(contentsOf: ["--compression-config", yamlURL.path])
+                    }
+
+                    args.append(contentsOf: [
                         "--output-dir", outputDirectory,
                         "--output-name", sanitizedName,
-                        "--compute-precision", "float16",
-                        "--include-debug-info",
+                        "--compute-precision", recipe.computePrecision.rawValue,
                         "--overwrite",
-                    ]
+                    ])
+
+                    if let maxContext = recipe.maxContextLength {
+                        args.append(contentsOf: ["--max-context-length", String(maxContext)])
+                    } else if recipe.targetPlatform == .iOS {
+                        args.append(contentsOf: ["--max-context-length", "4096"])
+                    }
 
                     try Task.checkCancellation()
                     continuation.yield(.stageChanged(.quantizing, progress: 0.15))
@@ -232,6 +261,21 @@ public actor CompressionExportWorker {
 
                     let handle = pipe.fileHandleForReading
                     var lineBuffer = Data()
+                    var recentLines: [String] = []
+
+                    func recordLine(_ rawLine: String) {
+                        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        recentLines.append(trimmed)
+                        if recentLines.count > 10 {
+                            recentLines.removeFirst(recentLines.count - 10)
+                        }
+                        continuation.yield(.logLine(rawLine))
+                        if let phase = Self.inferPhase(from: rawLine) {
+                            continuation.yield(.stageChanged(phase.0, progress: phase.1))
+                        }
+                    }
+
                     while true {
                         if processHandle.wasCancelled || Task.isCancelled {
                             processHandle.cancel()
@@ -244,12 +288,15 @@ public actor CompressionExportWorker {
                             let row = lineBuffer.subdata(in: 0..<nl.lowerBound)
                             lineBuffer.removeSubrange(0...nl.lowerBound)
                             if let line = String(data: row, encoding: .utf8), !line.isEmpty {
-                                continuation.yield(.logLine(line))
-                                if let phase = Self.inferPhase(from: line) {
-                                    continuation.yield(.stageChanged(phase.0, progress: phase.1))
-                                }
+                                recordLine(line)
                             }
                         }
+                    }
+
+                    if !lineBuffer.isEmpty,
+                       let trailing = String(data: lineBuffer, encoding: .utf8),
+                       !trailing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recordLine(trailing)
                     }
 
                     process.waitUntilExit()
@@ -258,11 +305,17 @@ public actor CompressionExportWorker {
                     } else if process.terminationStatus == 0 {
                         done.resume()
                     } else {
+                        let detail = Self.extractMeaningfulErrorLine(from: recentLines)
+                        let message = if let detail {
+                            "Export exited with code \(process.terminationStatus): \(detail)"
+                        } else {
+                            "Export exited with code \(process.terminationStatus)"
+                        }
                         done.resume(
                             throwing: NSError(
                                 domain: "CompressionExportWorker",
                                 code: Int(process.terminationStatus),
-                                userInfo: [NSLocalizedDescriptionKey: "Export exited with code \(process.terminationStatus)"]
+                                userInfo: [NSLocalizedDescriptionKey: message]
                             )
                         )
                     }
@@ -271,6 +324,17 @@ public actor CompressionExportWorker {
         } onCancel: {
             processHandle.cancel()
         }
+    }
+
+    private static func extractMeaningfulErrorLine(from lines: [String]) -> String? {
+        let errorMarkers = ["error:", "exception:", "401", "403", "httperror", "oserror", "valueerror", "runtimeerror", "keyerror", "filenotfounderror"]
+        if let matched = lines.reversed().first(where: { line in
+            let lower = line.lowercased()
+            return errorMarkers.contains(where: { lower.contains($0) })
+        }) {
+            return matched
+        }
+        return lines.last
     }
 
     private static func inferPhase(from line: String) -> (ExportPipelinePhase, Double)? {

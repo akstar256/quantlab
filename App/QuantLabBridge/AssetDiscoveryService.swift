@@ -22,9 +22,18 @@ public actor AssetDiscoveryService {
         }
 
         var descriptors: [ModelAssetDescriptor] = []
+        let childNames = Set(children.map(\.lastPathComponent))
         for childURL in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             if childURL.pathExtension == "aimodel" {
                 if let desc = try? await inspectAsset(bundleDirectoryURL: childURL.deletingLastPathComponent(), aimodelURL: childURL) {
+                    descriptors.append(desc)
+                }
+                continue
+            }
+            if childURL.pathExtension == "aimodelc" {
+                let stem = childURL.deletingPathExtension().lastPathComponent
+                if !childNames.contains("\(stem).aimodel"),
+                   let desc = try? await inspectAsset(bundleDirectoryURL: childURL.deletingLastPathComponent(), aimodelURL: childURL) {
                     descriptors.append(desc)
                 }
                 continue
@@ -33,9 +42,10 @@ public actor AssetDiscoveryService {
             let isDir = (try? childURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
 
-            // Look for `*.aimodel` inside the export directory
+            // Look for `*.aimodel` first, falling back to `*.aimodelc` inside the export directory
             if let subItems = try? fm.contentsOfDirectory(at: childURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
-               let aimodelURL = subItems.first(where: { $0.pathExtension == "aimodel" }) {
+               let aimodelURL = subItems.first(where: { $0.pathExtension == "aimodel" })
+                ?? subItems.first(where: { $0.pathExtension == "aimodelc" }) {
                 if let desc = try? await inspectAsset(bundleDirectoryURL: childURL, aimodelURL: aimodelURL) {
                     descriptors.append(desc)
                 }
@@ -44,15 +54,16 @@ public actor AssetDiscoveryService {
         return descriptors
     }
 
-    /// Inspects a single export directory or `.aimodel` URL using `AIModelAsset(contentsOf:)`.
+    /// Inspects a single export directory or `.aimodel`/`.aimodelc` URL using `AIModelAsset(contentsOf:)`.
     public func inspectAsset(at path: String) async throws -> ModelAssetDescriptor {
         let url = URL(fileURLWithPath: path)
-        if url.pathExtension == "aimodel" {
+        if url.pathExtension == "aimodel" || url.pathExtension == "aimodelc" {
             return try await inspectAsset(bundleDirectoryURL: url.deletingLastPathComponent(), aimodelURL: url)
         }
         let fm = FileManager.default
         let subItems = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        guard let aimodelURL = subItems.first(where: { $0.pathExtension == "aimodel" }) else {
+        guard let aimodelURL = subItems.first(where: { $0.pathExtension == "aimodel" })
+            ?? subItems.first(where: { $0.pathExtension == "aimodelc" }) else {
             throw CocoaError(.fileNoSuchFile)
         }
         return try await inspectAsset(bundleDirectoryURL: url, aimodelURL: aimodelURL)
@@ -70,9 +81,33 @@ public actor AssetDiscoveryService {
            let parsed = try? JSONDecoder().decode(ExportMetadataJSON.self, from: data) {
             if let name = parsed.name { displayName = name }
             hfModelID = parsed.source?.hf_model_id
-            compressionLabel = parsed.compression ?? "fp16"
             if let v = parsed.language?.vocab_size { vocabSize = v }
             if let ctx = parsed.language?.max_context_length { maxContextLength = ctx }
+
+            let rawCompression = parsed.compression?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isUncompressed = (rawCompression == nil || rawCompression?.isEmpty == true || rawCompression?.lowercased() == "none")
+            if isUncompressed {
+                let rawMetaString = String(data: data, encoding: .utf8)?.lowercased() ?? ""
+                let dirName = bundleDirectoryURL.lastPathComponent.lowercased()
+                let nameLower = displayName.lowercased()
+                if rawMetaString.contains("bf16")
+                    || rawMetaString.contains("bfloat16")
+                    || dirName.contains("bf16")
+                    || dirName.contains("bfloat16")
+                    || nameLower.contains("bf16")
+                    || nameLower.contains("bfloat16") {
+                    compressionLabel = "BF16"
+                } else {
+                    compressionLabel = "FP16"
+                }
+            } else if let rawCompression {
+                compressionLabel = rawCompression
+            }
+        } else {
+            let dirName = bundleDirectoryURL.lastPathComponent.lowercased()
+            if dirName.contains("bf16") || dirName.contains("bfloat16") {
+                compressionLabel = "BF16"
+            }
         }
 
         let asset = try AIModelAsset(contentsOf: aimodelURL)

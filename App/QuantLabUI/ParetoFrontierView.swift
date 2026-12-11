@@ -18,6 +18,14 @@ private enum EvalSuiteModeOption: String, CaseIterable, Identifiable {
     }
 }
 
+private enum EvalBreakdownFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case flipsOnly = "Flips Only"
+    case truncated = "Truncated"
+
+    var id: String { rawValue }
+}
+
 /// Tab 3: Swift Charts Pareto frontier (Effective BPW vs Apple Evaluations Accuracy) and task breakdown.
 public struct ParetoFrontierView: View {
     @Bindable public var document: QuantLabDocument
@@ -30,6 +38,7 @@ public struct ParetoFrontierView: View {
     @State private var pendingJSONLMapping: PendingJSONLMapping?
     @State private var lastImportedFile: (path: String, name: String)?
     @State private var wantsImportedModeWithoutFile = false
+    @State private var breakdownFilter: EvalBreakdownFilter = .all
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -477,6 +486,11 @@ public struct ParetoFrontierView: View {
 
     private func deleteRun(_ id: UUID) {
         document.deleteBenchmarkRun(id: id, undoManager: undoManager)
+        session.evaluationReportsByRunID.removeValue(forKey: id)
+        if session.lastBaselineRunID == id {
+            session.lastBaselineRunID = nil
+            session.lastBaselineEvaluationReport = nil
+        }
         if session.selectedBenchmarkID == id {
             session.selectedBenchmarkID = document.benchmarkRuns.last?.id
         }
@@ -522,8 +536,13 @@ public struct ParetoFrontierView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                    if let suite = run.suiteName {
-                        Text(run.questionCount.map { "\(suite) · \($0) Qs" } ?? suite)
+                    if run.suiteName != nil || (run.truncatedCount ?? 0) > 0 {
+                        let basePart: String? = run.suiteName.map { suite in
+                            run.questionCount.map { "\(suite) · \($0) Qs" } ?? suite
+                        }
+                        let truncPart: String? = (run.truncatedCount ?? 0) > 0 ? "\(run.truncatedCount ?? 0) truncated" : nil
+                        let footerText = [basePart, truncPart].compactMap { $0 }.joined(separator: " · ")
+                        Text(footerText)
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
@@ -562,15 +581,23 @@ public struct ParetoFrontierView: View {
     }
 
     private var evaluationBreakdownCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let displayedReport = session.displayedEvaluationReport
+        let activeComparison = session.activePairedComparison
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Apple Evaluations Task Breakdown")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let report = session.lastEvaluationReport {
+                if let report = displayedReport {
                     let passedCount = report.outcomes.filter(\.passed).count
-                    Text("\(report.suiteName) · \(passedCount)/\(report.outcomes.count) passed · \(report.variantName) · \(String(format: "%.1fs", report.durationSeconds))")
+                    let truncSegment: String = {
+                        guard report.truncatedCount > 0 else { return "" }
+                        let truncPct = Int((report.truncationRate * 100).rounded())
+                        return " · Truncated: \(report.truncatedCount)/\(report.outcomes.count) (\(truncPct)%)"
+                    }()
+                    Text("\(report.suiteName) · \(passedCount)/\(report.outcomes.count) passed\(truncSegment) · \(report.variantName) · \(String(format: "%.1fs", report.durationSeconds))")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -585,49 +612,41 @@ public struct ParetoFrontierView: View {
                 }
             }
 
-            if let report = session.lastEvaluationReport {
+            if let report = displayedReport {
+                if let comparison = activeComparison {
+                    pairedComparisonStrip(comparison: comparison)
+                } else if report.truncatedCount > 0 {
+                    truncationFilterStrip(report: report)
+                }
+
+                let effectiveFilter: EvalBreakdownFilter = (activeComparison == nil && breakdownFilter == .flipsOnly) ? .all : breakdownFilter
+                let filteredOutcomes = report.outcomes.filter { outcome in
+                    switch effectiveFilter {
+                    case .all:
+                        return true
+                    case .flipsOnly:
+                        guard let comparison = activeComparison,
+                              let status = comparison.perPromptStatus[outcome.prompt] else {
+                            return false
+                        }
+                        return status == .regressed || status == .improved
+                    case .truncated:
+                        return outcome.wasTruncatedInThinking
+                    }
+                }
+
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        ForEach(report.outcomes) { outcome in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: outcome.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .foregroundStyle(outcome.passed ? Color.teal : Color.orange)
-                                        .font(.caption)
-
-                                    Text(outcome.category)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(width: 82, alignment: .leading)
-                                        .lineLimit(1)
-
-                                    Text("Exp: \(outcome.expected)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-
-                                    Spacer(minLength: 8)
-
-                                    Text(outcome.rationale)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-
-                                Text(outcome.prompt)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .padding(.leading, 22)
-
-                                Text(outcome.actualResponse)
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
-                                    .padding(.leading, 22)
+                        if filteredOutcomes.isEmpty {
+                            Text("No tasks match the selected filter.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(filteredOutcomes) { outcome in
+                                outcomeRow(outcome: outcome, comparison: activeComparison)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
@@ -645,6 +664,140 @@ public struct ParetoFrontierView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private func pairedComparisonStrip(comparison: PairedEvalComparison) -> some View {
+        let deltaPct = comparison.netAccuracyDelta * 100
+        let deltaColor: Color = deltaPct > 0.5 ? .teal : (deltaPct < -0.5 ? .orange : .secondary)
+        let pFormatted = comparison.mcnemarPValue < 0.001
+            ? "p < 0.001"
+            : String(format: "p = %.3f", comparison.mcnemarPValue)
+        let sigLabel = comparison.mcnemarPValue < 0.05 ? "stat. sig." : "n.s."
+
+        return HStack(spacing: 10) {
+            Label("Paired vs. Baseline", systemImage: "arrow.left.arrow.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Text(String(format: "Net %+.0f%%", deltaPct))
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(deltaColor)
+
+            Text(String(format: "Flip %.0f%% (%d ✓→✗ · %d ✗→✓)", comparison.flipRate * 100, comparison.regressions, comparison.improvements))
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Text("McNemar \(pFormatted) (\(sigLabel))")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(comparison.mcnemarPValue < 0.05 ? .orange : .secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Picker("Filter", selection: $breakdownFilter) {
+                ForEach(EvalBreakdownFilter.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func truncationFilterStrip(report: QuantEvaluationReport) -> some View {
+        let truncPct = Int((report.truncationRate * 100).rounded())
+        return HStack(spacing: 10) {
+            Text("Think-loop truncations: \(report.truncatedCount)/\(report.outcomes.count) (\(truncPct)%)")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+
+            if let nonTruncAcc = report.nonTruncatedAccuracy {
+                Text(String(format: "Non-truncated accuracy: %.0f%%", nonTruncAcc * 100))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Picker("Filter", selection: Binding(
+                get: { breakdownFilter == .truncated ? EvalBreakdownFilter.truncated : .all },
+                set: { breakdownFilter = $0 }
+            )) {
+                Text(EvalBreakdownFilter.all.rawValue).tag(EvalBreakdownFilter.all)
+                Text(EvalBreakdownFilter.truncated.rawValue).tag(EvalBreakdownFilter.truncated)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func outcomeRow(outcome: EvaluationTaskOutcome, comparison: PairedEvalComparison?) -> some View {
+        let flipStatus = comparison?.perPromptStatus[outcome.prompt]
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: outcome.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(outcome.passed ? Color.teal : Color.orange)
+                    .font(.caption)
+
+                Text(outcome.category)
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 82, alignment: .leading)
+                    .lineLimit(1)
+
+                Text("Exp: \(outcome.expected)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if flipStatus == .regressed {
+                    Text("✓→✗ Regressed")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                } else if flipStatus == .improved {
+                    Text("✗→✓ Improved")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.teal)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(outcome.rationale)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Text(outcome.prompt)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .padding(.leading, 22)
+
+            Text(outcome.actualResponse)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .padding(.leading, 22)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func computeParetoFrontier(from runs: [VariantBenchmarkRun]) -> [VariantBenchmarkRun] {

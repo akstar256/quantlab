@@ -17,7 +17,8 @@ public struct MemoryPressureGaugeView: View {
         let budgetBytes = max(1, liveMemory.totalSystemBytes)
         let weightFraction = min(1.0, Double(estimate.estimatedWeightBytes) / Double(budgetBytes))
         let kvFraction = min(1.0 - weightFraction, Double(estimate.estimatedKVCacheBytes) / Double(budgetBytes))
-        let liveFraction = min(1.0, Double(liveMemory.processFootprintBytes) / Double(budgetBytes))
+        let liveBytes = max(liveMemory.processFootprintBytes, liveMemory.wiredMemoryBytes)
+        let liveFraction = min(1.0, Double(liveBytes) / Double(budgetBytes))
         let totalFraction = max(liveFraction, weightFraction + kvFraction)
 
         VStack(alignment: .leading, spacing: 6) {
@@ -27,9 +28,9 @@ public struct MemoryPressureGaugeView: View {
                     .foregroundStyle(.secondary)
                 Text(
                     String(
-                        format: "%.2f GB est · %.2f GB live / %.0f GB",
+                        format: "%.2f GB est · %.1f GB wired / %.0f GB",
                         estimate.estimatedTotalRuntimeGB,
-                        liveMemory.processFootprintGB,
+                        liveMemory.wiredMemoryGB,
                         liveMemory.totalSystemGB
                     )
                 )
@@ -71,7 +72,7 @@ public struct MemoryPressureGaugeView: View {
                             )
                         }
 
-                        // Live process footprint tick mark
+                        // Live Metal/process footprint tick mark
                         if liveFraction > 0.005 {
                             Rectangle()
                                 .fill(.primary.opacity(0.8))
@@ -83,6 +84,16 @@ public struct MemoryPressureGaugeView: View {
                 .frame(height: 10)
             }
         }
+        .help(
+            String(
+                format: "Estimated runtime: %.2f GB · App footprint: %.2f GB · Wired (GPU/kernel): %.1f GB · System used: %.1f / %.0f GB",
+                estimate.estimatedTotalRuntimeGB,
+                liveMemory.processFootprintGB,
+                liveMemory.wiredMemoryGB,
+                liveMemory.systemUsedGB,
+                liveMemory.totalSystemGB
+            )
+        )
         .accessibilityElement(children: .combine)
     }
 }

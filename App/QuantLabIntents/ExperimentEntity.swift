@@ -4,6 +4,8 @@ import Foundation
 
 /// AppEnum exposing QuantLab's core compression recipe presets to Shortcuts & Spotlight.
 public enum QuantLabExperimentPresetEnum: String, AppEnum, Sendable {
+    case baselineBF16 = "baseline_bf16"
+    case int8Mac = "int8_mac"
     case fourBitMac = "4bit_mac"
     case mixedFourEightBit = "mixed_4_8_bit"
     case threeBitPalettized = "3bit_palettized"
@@ -12,6 +14,8 @@ public enum QuantLabExperimentPresetEnum: String, AppEnum, Sendable {
     public static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Compression Preset")
 
     public static let caseDisplayRepresentations: [QuantLabExperimentPresetEnum: DisplayRepresentation] = [
+        .baselineBF16: DisplayRepresentation(title: "Baseline (BF16)"),
+        .int8Mac: DisplayRepresentation(title: "INT8 Mac (Per-Channel)"),
         .fourBitMac: DisplayRepresentation(title: "4-bit Mac (Block 32)"),
         .mixedFourEightBit: DisplayRepresentation(title: "Mixed 4/8-bit Boundary Protected"),
         .threeBitPalettized: DisplayRepresentation(title: "3-bit Palettized (iOS/Compact)"),
@@ -20,6 +24,8 @@ public enum QuantLabExperimentPresetEnum: String, AppEnum, Sendable {
 
     public var recipeKind: RecipePresetKind {
         switch self {
+        case .baselineBF16: .baselineBF16
+        case .int8Mac: .int8Mac
         case .fourBitMac: .fourBitMac
         case .mixedFourEightBit: .mixedFourEightBit
         case .threeBitPalettized: .threeBitPalettized
@@ -114,7 +120,8 @@ public struct ExperimentEntityQuery: IndexedEntityQuery, EntityStringQuery {
     static func loadAllEntities() async -> [ExperimentEntity] {
         let assets = await AssetDiscoveryService.shared.discoverAssets(in: QuantLabDocument.defaultExportsDirectory)
         var results: [ExperimentEntity] = assets.map { asset in
-            let approxBPW: Double = asset.compressionLabel.lowercased() == "fp16"
+            let comp = asset.compressionLabel.lowercased()
+            let approxBPW: Double = ["fp16", "float16", "bf16", "bfloat16", "none"].contains(comp)
                 ? 16.0
                 : (asset.displayName.contains("4bit") ? 4.5 : 8.0)
             return ExperimentEntity(
@@ -126,7 +133,7 @@ public struct ExperimentEntityQuery: IndexedEntityQuery, EntityStringQuery {
             )
         }
 
-        for preset in [RecipePresetKind.fourBitMac, .mixedFourEightBit, .threeBitPalettized, .fp4Mac] {
+        for preset in [RecipePresetKind.baselineBF16, .int8Mac, .fourBitMac, .mixedFourEightBit, .threeBitPalettized, .fp4Mac] {
             let recipe = CompressionRecipe.makePreset(preset, numLayers: ModelArchitectureProfile.qwen3_0_6B.numLayers)
             let est = RecipeMemoryEstimate.estimate(recipe: recipe, architecture: .qwen3_0_6B)
             results.append(

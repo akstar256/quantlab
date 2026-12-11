@@ -609,7 +609,7 @@ struct OnboardingLogitDiffStageView: View {
                     Spacer()
 
                     HStack(spacing: 14) {
-                        LegendSwatch(color: OnboardingPalette.tealBright, label: "FP16 Baseline")
+                        LegendSwatch(color: OnboardingPalette.tealBright, label: "FP16 / BF16 Baseline")
                         LegendSwatch(
                             color: stepData.isPeakDivergence ? OnboardingPalette.amberSignal : OnboardingPalette.tealDeep,
                             label: "4-Bit Candidate"
@@ -752,7 +752,7 @@ struct OnboardingReadyStageView: View {
                     symbol: "square.stack.3d.up",
                     title: "Pre-exported .aimodel Bundles",
                     detail: bundleDetail(for: snapshot),
-                    isReady: snapshot?.bothStarterBundlesAvailable ?? false,
+                    isReady: (snapshot?.bothStarterBundlesAvailable ?? false) || (snapshot?.discoveredExportCount ?? 0) > 0,
                     reduceMotion: reduceMotion
                 )
 
@@ -829,8 +829,10 @@ struct OnboardingReadyStageView: View {
 
     private func bundleDetail(for snapshot: OnboardingEnvironmentSnapshot?) -> String {
         guard let snapshot else { return "Scanning ~/Downloads/coreai-models/exports…" }
-        if snapshot.bothStarterBundlesAvailable {
-            return "qwen3_0_6b_dynamic & qwen3_0_6b_4bit_dynamic (\(snapshot.discoveredExportCount) total)"
+        let names = snapshot.discoveredBundleNames
+        if !names.isEmpty {
+            let preview = names.prefix(2).joined(separator: " & ")
+            return "\(preview) (\(snapshot.discoveredExportCount) total)"
         }
         if snapshot.discoveredExportCount > 0 {
             return "\(snapshot.discoveredExportCount) bundle(s) found in exports"

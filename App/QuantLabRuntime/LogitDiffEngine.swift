@@ -131,121 +131,228 @@ public actor LogitDiffEngine {
                         continuation.yield(.memoryUpdated(snap))
                     }
 
-                    // 1. Load & measure GPU pipelined throughput + free-running generation
-                    continuation.yield(.status("Loading pipelined GPU engine for \(baselineName)…"))
-                    let baseFast = try await self.loadPipelined(path: resolvedBaselinePath, isBaseline: true)
-                    sampleMemory()
+                    self.releaseAllSlots()
 
-                    let promptTokens = Self.encodePrompt(prompt, tokenizer: baseFast.tokenizer)
-                    continuation.yield(.status("Streaming baseline output (\(baselineName))…"))
-                    let baseGen = try await Self.measurePipelinedGeneration(
-                        engine: baseFast.engine,
-                        tokenizer: baseFast.tokenizer,
-                        promptTokens: promptTokens,
-                        maxTokens: maxTokens
-                    ) { chunk in
-                        continuation.yield(.baselineToken(chunk))
-                    }
-                    sampleMemory()
+                    // Single-model fast path (used for baseline-only & cross-family throughput measurement)
+                    let stdBaseline = URL(fileURLWithPath: resolvedBaselinePath).standardizedFileURL.path
+                    let stdCandidate = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+                    if stdBaseline == stdCandidate {
+                        let singleGen: GenerationTimingResult = try await {
+                            continuation.yield(.status("Loading pipelined GPU engine for \(candidateName)…"))
+                            let fast = try await self.loadPipelined(path: candidatePath, isBaseline: false)
+                            sampleMemory()
 
-                    continuation.yield(.status("Loading pipelined GPU engine for \(candidateName)…"))
-                    let candFast = try await self.loadPipelined(path: candidatePath, isBaseline: false)
-                    sampleMemory()
+                            let promptTokens = Self.encodePrompt(prompt, tokenizer: fast.tokenizer)
+                            continuation.yield(.status("Measuring throughput (\(candidateName))…"))
+                            let gen = try await Self.measurePipelinedGeneration(
+                                engine: fast.engine,
+                                tokenizer: fast.tokenizer,
+                                promptTokens: promptTokens,
+                                maxTokens: maxTokens
+                            ) { chunk in
+                                continuation.yield(.candidateToken(chunk))
+                            }
+                            return gen
+                        }()
+                        self.releaseAllSlots()
+                        sampleMemory()
 
-                    continuation.yield(.status("Streaming candidate output (\(candidateName))…"))
-                    let candTokens = Self.encodePrompt(prompt, tokenizer: candFast.tokenizer)
-                    let candGen = try await Self.measurePipelinedGeneration(
-                        engine: candFast.engine,
-                        tokenizer: candFast.tokenizer,
-                        promptTokens: candTokens,
-                        maxTokens: maxTokens
-                    ) { chunk in
-                        continuation.yield(.candidateToken(chunk))
-                    }
-                    sampleMemory()
-
-                    // Release pipelined engines before loading sequential engines if memory is tight
-                    // (both 0.6B models easily coexist in 24 GB Unified Memory, but keep sequential clean)
-                    let logitStepsCount = min(maxTokens, 20)
-                    continuation.yield(.status("Extracting FP16 baseline logits (\(logitStepsCount) steps)…"))
-                    let baseSeq = try await self.loadSequential(path: resolvedBaselinePath, isBaseline: true)
-                    try await baseSeq.engine.reset()
-                    sampleMemory()
-
-                    let baseSeqPromptTokens = Self.encodePrompt(prompt, tokenizer: baseSeq.tokenizer)
-                    let baseSequence = try await baseSeq.engine.generate(
-                        with: baseSeqPromptTokens,
-                        samplingConfiguration: .greedy,
-                        inferenceOptions: .sampleWithLogits(maxTokens: logitStepsCount)
-                    )
-
-                    var baselineTokenIDs: [Int32] = []
-                    var baselineLogitsPerStep: [[Float]] = []
-
-                    for try await stepOutput in baseSequence {
-                        if Task.isCancelled { throw CancellationError() }
-                        baselineTokenIDs.append(stepOutput.tokenId)
-                        let floatLogits = (stepOutput.logits ?? []).map { Float($0) }
-                        baselineLogitsPerStep.append(floatLogits)
-                    }
-                    sampleMemory()
-
-                    continuation.yield(.status("Evaluating candidate logits along baseline trajectory…"))
-                    let candSeq = try await self.loadSequential(path: candidatePath, isBaseline: false)
-                    try await candSeq.engine.reset()
-                    sampleMemory()
-
-                    let candSeqPromptTokens = Self.encodePrompt(prompt, tokenizer: candSeq.tokenizer)
-                    let candSequence = try await candSeq.engine.generate(
-                        with: candSeqPromptTokens,
-                        samplingConfiguration: .greedy,
-                        inferenceOptions: .eval(
-                            maxTokens: baselineTokenIDs.count,
-                            forcedContinuation: baselineTokenIDs
+                        let result = LogitDiffRunResult(
+                            prompt: prompt,
+                            baselineName: baselineName,
+                            candidateName: candidateName,
+                            baselineOutputText: singleGen.text,
+                            candidateOutputText: singleGen.text,
+                            baselinePrefillMs: singleGen.prefillMs,
+                            candidatePrefillMs: singleGen.prefillMs,
+                            baselineDecodeTokensPerSec: singleGen.decodeTokPerSec,
+                            candidateDecodeTokensPerSec: singleGen.decodeTokPerSec,
+                            peakUnifiedMemoryMB: peakMemoryMB,
+                            steps: []
                         )
-                    )
 
-                    var diffSteps: [TokenDiffStep] = []
-                    var stepIndex = 0
-                    for try await candOutput in candSequence {
-                        if Task.isCancelled { throw CancellationError() }
-                        guard stepIndex < baselineLogitsPerStep.count else { break }
+                        await CoreAIExecutionGate.shared.release()
+                        continuation.yield(.status("Throughput measurement complete"))
+                        continuation.yield(.completed(result))
+                        continuation.finish()
+                        return
+                    }
 
-                        let bLogits = baselineLogitsPerStep[stepIndex]
-                        let cLogits = (candOutput.logits ?? []).map { Float($0) }
-                        let bTokenID = baselineTokenIDs[stepIndex]
-                        let cTokenID = Self.argmaxTokenID(cLogits) ?? bTokenID
+                    // 1. Load & measure GPU pipelined throughput + free-running generation (Baseline)
+                    let baseGen: GenerationTimingResult = try await {
+                        continuation.yield(.status("Loading pipelined GPU engine for \(baselineName)…"))
+                        let baseFast = try await self.loadPipelined(path: resolvedBaselinePath, isBaseline: true)
+                        sampleMemory()
 
-                        let kl = QuantizationMath.klDivergence(baselineLogits: bLogits, candidateLogits: cLogits)
-                        let cos = QuantizationMath.cosineSimilarity(bLogits, cLogits)
-                        let bEnt = QuantizationMath.entropy(logits: bLogits)
-                        let cEnt = QuantizationMath.entropy(logits: cLogits)
+                        let promptTokens = Self.encodePrompt(prompt, tokenizer: baseFast.tokenizer)
+                        continuation.yield(.status("Streaming baseline output (\(baselineName))…"))
+                        let gen = try await Self.measurePipelinedGeneration(
+                            engine: baseFast.engine,
+                            tokenizer: baseFast.tokenizer,
+                            promptTokens: promptTokens,
+                            maxTokens: maxTokens
+                        ) { chunk in
+                            continuation.yield(.baselineToken(chunk))
+                        }
+                        return gen
+                    }()
+                    self.releaseBaselineFast()
+                    sampleMemory()
 
-                        let shifts = QuantizationMath.topKProbabilityShifts(
-                            baselineLogits: bLogits,
-                            candidateLogits: cLogits,
-                            k: 5
-                        ) { tokID in
-                            Self.decodeSingleToken(tokID, tokenizer: baseSeq.tokenizer)
+                    // 2. Load & measure GPU pipelined throughput + free-running generation (Candidate)
+                    let candGen: GenerationTimingResult = try await {
+                        continuation.yield(.status("Loading pipelined GPU engine for \(candidateName)…"))
+                        let candFast = try await self.loadPipelined(path: candidatePath, isBaseline: false)
+                        sampleMemory()
+
+                        continuation.yield(.status("Streaming candidate output (\(candidateName))…"))
+                        let candTokens = Self.encodePrompt(prompt, tokenizer: candFast.tokenizer)
+                        let gen = try await Self.measurePipelinedGeneration(
+                            engine: candFast.engine,
+                            tokenizer: candFast.tokenizer,
+                            promptTokens: candTokens,
+                            maxTokens: maxTokens
+                        ) { chunk in
+                            continuation.yield(.candidateToken(chunk))
+                        }
+                        return gen
+                    }()
+                    self.releaseCandidateFast()
+                    sampleMemory()
+
+                    // 3. Extract teacher-forced trajectory & logits from sequential baseline engine
+                    let logitStepsCount = min(maxTokens, 20)
+                    let (baseTokenizer, baselineTokenIDs, baselineLogitsPerStep): (any Tokenizer, [Int32], [[Float]]) = try await {
+                        continuation.yield(.status("Extracting baseline logits (\(logitStepsCount) steps)…"))
+                        let baseSeq = try await self.loadSequential(path: resolvedBaselinePath, isBaseline: true)
+                        try await baseSeq.engine.reset()
+                        sampleMemory()
+
+                        let baseSeqPromptTokens = Self.encodePrompt(prompt, tokenizer: baseSeq.tokenizer)
+                        let baseSequence = try await baseSeq.engine.generate(
+                            with: baseSeqPromptTokens,
+                            samplingConfiguration: .greedy,
+                            inferenceOptions: .sampleWithLogits(maxTokens: logitStepsCount)
+                        )
+
+                        var collectedIDs: [Int32] = []
+                        var collectedLogits: [[Float]] = []
+
+                        for try await stepOutput in baseSequence {
+                            if Task.isCancelled { throw CancellationError() }
+                            collectedIDs.append(stepOutput.tokenId)
+                            let floatLogits = (stepOutput.logits ?? []).map { Float($0) }
+                            collectedLogits.append(floatLogits)
+                        }
+                        return (baseSeq.tokenizer, collectedIDs, collectedLogits)
+                    }()
+                    self.releaseBaselineSeq()
+                    sampleMemory()
+
+                    // 4. Evaluate candidate logits along baseline trajectory
+                    let diffSteps: [TokenDiffStep] = try await {
+                        continuation.yield(.status("Evaluating candidate logits along baseline trajectory…"))
+                        let candSeq = try await self.loadSequential(path: candidatePath, isBaseline: false)
+                        try await candSeq.engine.reset()
+                        sampleMemory()
+
+                        let baselineVocabCount = baselineLogitsPerStep.first?.count ?? 0
+                        let candMetadataVocabCount = Self.readMetadataVocabSize(at: candidatePath)
+                        if let candMetadataVocabCount,
+                           baselineVocabCount > 0,
+                           candMetadataVocabCount > 0,
+                           baselineVocabCount != candMetadataVocabCount {
+                            throw NSError(
+                                domain: "LogitDiffEngine",
+                                code: 2,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Baseline and Candidate have different vocabulary sizes (\(baselineVocabCount) vs. \(candMetadataVocabCount)). Select a Baseline and Candidate from the same model family."
+                                ]
+                            )
                         }
 
-                        let step = TokenDiffStep(
-                            stepIndex: stepIndex,
-                            baselineTokenID: bTokenID,
-                            baselineTokenText: Self.decodeSingleToken(bTokenID, tokenizer: baseSeq.tokenizer),
-                            candidateTokenID: cTokenID,
-                            candidateTokenText: Self.decodeSingleToken(cTokenID, tokenizer: candSeq.tokenizer),
-                            klDivergence: kl,
-                            cosineSimilarity: cos,
-                            baselineEntropy: bEnt,
-                            candidateEntropy: cEnt,
-                            topShifts: shifts
+                        let maxValidTokenID = candMetadataVocabCount ?? (baselineVocabCount > 0 ? baselineVocabCount : nil)
+                        let fallbackTokenID = Self.clampedFallbackTokenID(
+                            eosTokenID: candSeq.tokenizer.eosTokenId,
+                            maxVocabCount: maxValidTokenID
                         )
-                        diffSteps.append(step)
-                        continuation.yield(.diffStep(step))
-                        stepIndex += 1
-                    }
+                        let safeForcedTokens = Self.sanitizedForcedTokens(
+                            baselineTokenIDs,
+                            maxVocabCount: maxValidTokenID,
+                            fallbackTokenID: fallbackTokenID
+                        )
+
+                        let candSeqPromptTokens = Self.encodePrompt(prompt, tokenizer: candSeq.tokenizer)
+                        let candSequence = try await candSeq.engine.generate(
+                            with: candSeqPromptTokens,
+                            samplingConfiguration: .greedy,
+                            inferenceOptions: .eval(
+                                maxTokens: safeForcedTokens.count,
+                                forcedContinuation: safeForcedTokens
+                            )
+                        )
+
+                        var collectedSteps: [TokenDiffStep] = []
+                        var stepIndex = 0
+                        for try await candOutput in candSequence {
+                            if Task.isCancelled { throw CancellationError() }
+                            guard stepIndex < baselineLogitsPerStep.count else { break }
+
+                            let bLogits = baselineLogitsPerStep[stepIndex]
+                            let cLogits = (candOutput.logits ?? []).map { Float($0) }
+                            guard !bLogits.isEmpty, bLogits.count == cLogits.count else {
+                                throw NSError(
+                                    domain: "LogitDiffEngine",
+                                    code: 2,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey:
+                                            "Baseline and Candidate have different vocabulary sizes (\(bLogits.count) vs. \(cLogits.count)). Select a Baseline and Candidate from the same model family."
+                                    ]
+                                )
+                            }
+
+                            let bTokenID = baselineTokenIDs[stepIndex]
+                            let cTokenID = Self.argmaxTokenID(cLogits) ?? bTokenID
+
+                            let kl = QuantizationMath.klDivergence(baselineLogits: bLogits, candidateLogits: cLogits)
+                            let cos = QuantizationMath.cosineSimilarity(bLogits, cLogits)
+                            let bEnt = QuantizationMath.entropy(logits: bLogits)
+                            let cEnt = QuantizationMath.entropy(logits: cLogits)
+
+                            let shifts = QuantizationMath.topKProbabilityShifts(
+                                baselineLogits: bLogits,
+                                candidateLogits: cLogits,
+                                k: 5
+                            ) { tokID in
+                                Self.decodeSingleToken(tokID, tokenizer: baseTokenizer)
+                            }
+
+                            let step = TokenDiffStep(
+                                stepIndex: stepIndex,
+                                baselineTokenID: bTokenID,
+                                baselineTokenText: Self.decodeSingleToken(bTokenID, tokenizer: baseTokenizer),
+                                candidateTokenID: cTokenID,
+                                candidateTokenText: Self.decodeSingleToken(cTokenID, tokenizer: candSeq.tokenizer),
+                                klDivergence: kl,
+                                cosineSimilarity: cos,
+                                baselineEntropy: bEnt,
+                                candidateEntropy: cEnt,
+                                topShifts: shifts
+                            )
+                            collectedSteps.append(step)
+                            continuation.yield(.diffStep(step))
+                            stepIndex += 1
+                        }
+                        return collectedSteps
+                    }()
                     sampleMemory()
+
+                    let peakBytes = Int64(peakMemoryMB * 1_048_576.0)
+                    let halfPhysicalMemory = Int64(ProcessInfo.processInfo.physicalMemory / 2)
+                    if peakBytes > halfPhysicalMemory {
+                        self.releaseCandidateSeq()
+                    }
 
                     let result = LogitDiffRunResult(
                         prompt: prompt,
@@ -266,6 +373,7 @@ public actor LogitDiffEngine {
                     continuation.yield(.completed(result))
                     continuation.finish()
                 } catch {
+                    self.releaseAllSlots()
                     await CoreAIExecutionGate.shared.release()
                     continuation.finish(throwing: error)
                 }
@@ -274,6 +382,66 @@ public actor LogitDiffEngine {
             continuation.onTermination = { _ in
                 task.cancel()
             }
+        }
+    }
+
+    private func releaseBaselineFast() {
+        baselineFast = nil
+    }
+
+    private func releaseCandidateFast() {
+        candidateFast = nil
+    }
+
+    private func releaseBaselineSeq() {
+        baselineSeq = nil
+    }
+
+    private func releaseCandidateSeq() {
+        candidateSeq = nil
+    }
+
+    private func releaseAllSlots() {
+        baselineSeq = nil
+        candidateSeq = nil
+        baselineFast = nil
+        candidateFast = nil
+    }
+
+    private static func readMetadataVocabSize(at bundleDirectoryPath: String) -> Int? {
+        let metaURL = URL(fileURLWithPath: bundleDirectoryPath, isDirectory: true)
+            .appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let language = json["language"] as? [String: Any],
+              let vocab = (language["vocab_size"] as? NSNumber)?.intValue,
+              vocab > 0 else {
+            return nil
+        }
+        return vocab
+    }
+
+    private static func clampedFallbackTokenID(eosTokenID: Int?, maxVocabCount: Int?) -> Int32 {
+        let raw = max(0, eosTokenID ?? 0)
+        if let maxVocabCount, maxVocabCount > 0 {
+            return Int32(min(raw, maxVocabCount - 1))
+        }
+        return Int32(raw)
+    }
+
+    private static func sanitizedForcedTokens(
+        _ tokenIDs: [Int32],
+        maxVocabCount: Int?,
+        fallbackTokenID: Int32
+    ) -> [Int32] {
+        tokenIDs.map { tid in
+            if tid < 0 {
+                return fallbackTokenID
+            }
+            if let maxVocabCount, maxVocabCount > 0, Int(tid) >= maxVocabCount {
+                return fallbackTokenID
+            }
+            return tid
         }
     }
 

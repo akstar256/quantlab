@@ -84,6 +84,7 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
     public var evaluationSummary: String?
     public var suiteName: String?
     public var questionCount: Int?
+    public var truncatedCount: Int?
 
     public init(
         id: UUID = UUID(),
@@ -99,7 +100,8 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
         evaluationScore: Double? = nil,
         evaluationSummary: String? = nil,
         suiteName: String? = nil,
-        questionCount: Int? = nil
+        questionCount: Int? = nil,
+        truncatedCount: Int? = nil
     ) {
         self.id = id
         self.variantName = variantName
@@ -115,6 +117,7 @@ public struct VariantBenchmarkRun: Codable, Sendable, Equatable, Identifiable {
         self.evaluationSummary = evaluationSummary
         self.suiteName = suiteName
         self.questionCount = questionCount
+        self.truncatedCount = truncatedCount
     }
 }
 

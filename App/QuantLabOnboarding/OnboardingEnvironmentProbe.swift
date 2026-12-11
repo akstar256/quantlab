@@ -10,6 +10,7 @@ public struct OnboardingEnvironmentSnapshot: Sendable, Equatable {
     public var baselineBundleAvailable: Bool
     public var candidateBundleAvailable: Bool
     public var discoveredExportCount: Int
+    public var discoveredBundleNames: [String]
     public var coreAIOptRepoAvailable: Bool
     public var uvBinaryAvailable: Bool
 
@@ -22,6 +23,7 @@ public struct OnboardingEnvironmentSnapshot: Sendable, Equatable {
         baselineBundleAvailable: Bool,
         candidateBundleAvailable: Bool,
         discoveredExportCount: Int,
+        discoveredBundleNames: [String] = [],
         coreAIOptRepoAvailable: Bool,
         uvBinaryAvailable: Bool
     ) {
@@ -33,6 +35,7 @@ public struct OnboardingEnvironmentSnapshot: Sendable, Equatable {
         self.baselineBundleAvailable = baselineBundleAvailable
         self.candidateBundleAvailable = candidateBundleAvailable
         self.discoveredExportCount = discoveredExportCount
+        self.discoveredBundleNames = discoveredBundleNames
         self.coreAIOptRepoAvailable = coreAIOptRepoAvailable
         self.uvBinaryAvailable = uvBinaryAvailable
     }
@@ -73,7 +76,8 @@ public actor OnboardingEnvironmentProbe {
         let fm = FileManager.default
         let baselineExists = Self.containsAIModelBundle(atPath: baselinePath, fileManager: fm)
         let candidateExists = Self.containsAIModelBundle(atPath: candidatePath, fileManager: fm)
-        let exportCount = Self.countAIModelBundles(inDirectory: exportsDirectory, fileManager: fm)
+        let discoveredNames = Self.discoverAIModelBundleNames(inDirectory: exportsDirectory, fileManager: fm)
+        let exportCount = discoveredNames.count
         let repoExists = fm.fileExists(atPath: repoPath)
         let uvExists = Self.findUVBinary(fileManager: fm) != nil
 
@@ -86,6 +90,7 @@ public actor OnboardingEnvironmentProbe {
             baselineBundleAvailable: baselineExists,
             candidateBundleAvailable: candidateExists,
             discoveredExportCount: exportCount,
+            discoveredBundleNames: discoveredNames,
             coreAIOptRepoAvailable: repoExists,
             uvBinaryAvailable: uvExists
         )
@@ -155,17 +160,21 @@ public actor OnboardingEnvironmentProbe {
         return children.contains { $0.hasSuffix(".aimodel") }
     }
 
-    nonisolated static func countAIModelBundles(inDirectory directory: String, fileManager: FileManager = .default) -> Int {
+    nonisolated static func discoverAIModelBundleNames(inDirectory directory: String, fileManager: FileManager = .default) -> [String] {
         guard let children = try? fileManager.contentsOfDirectory(atPath: directory) else {
-            return 0
+            return []
         }
-        var count = 0
-        for child in children where !child.hasPrefix(".") {
+        var names: [String] = []
+        for child in children.sorted() where !child.hasPrefix(".") {
             let full = (directory as NSString).appendingPathComponent(child)
             if containsAIModelBundle(atPath: full, fileManager: fileManager) {
-                count += 1
+                names.append(child)
             }
         }
-        return count
+        return names
+    }
+
+    nonisolated static func countAIModelBundles(inDirectory directory: String, fileManager: FileManager = .default) -> Int {
+        discoverAIModelBundleNames(inDirectory: directory, fileManager: fileManager).count
     }
 }

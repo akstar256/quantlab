@@ -9,6 +9,7 @@ public struct LayerInspectorView: View {
 
     @Environment(\.undoManager) private var undoManager
     @State private var copiedYAML = false
+    @State private var showingExportInfo = false
 
     public init(document: QuantLabDocument, session: QuantLabSessionViewModel) {
         self.document = document
@@ -218,10 +219,24 @@ public struct LayerInspectorView: View {
             )
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Export .aimodel")
-                    .font(.caption.weight(.semibold))
+                HStack(spacing: 5) {
+                    Text("Export .aimodel")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+                    Button("Model & Export Compatibility", systemImage: "info.circle") {
+                        showingExportInfo.toggle()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
                     .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
+                    .help("View model compatibility and export pre-flight checks")
+                    .popover(isPresented: $showingExportInfo, arrowEdge: .leading) {
+                        ModelCompatibilityInfoPopover(document: document, session: session)
+                    }
+                    Spacer()
+                }
 
                 TextField("Output folder name", text: $session.exportVariantName)
                     .textFieldStyle(.roundedBorder)

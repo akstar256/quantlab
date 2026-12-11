@@ -24,7 +24,12 @@ public struct RunCompressionJobIntent: AppIntent, LongRunningIntent, Cancellable
         let arch = ModelArchitectureProfile.qwen3_0_6B
         let recipe = CompressionRecipe.makePreset(preset.recipeKind, numLayers: arch.numLayers)
         let estimate = RecipeMemoryEstimate.estimate(recipe: recipe, architecture: arch)
-        let yaml = CoreAIOptYAMLGenerator.generateYAML(for: recipe, numLayers: arch.numLayers)
+        let yaml = CoreAIOptYAMLGenerator.generateYAML(
+            for: recipe,
+            numLayers: arch.numLayers,
+            architectureName: arch.architectureName,
+            modelID: arch.modelID
+        )
 
         progress.localizedDescription = "Preparing \(recipe.name)…"
         progress.totalUnitCount = 100

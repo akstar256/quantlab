@@ -113,6 +113,8 @@ public final class QuantLabDocument: Document {
     public static let defaultFP16ExportPath = (NSHomeDirectory() as NSString)
         .appendingPathComponent("Downloads/coreai-models/exports/qwen3_0_6b_dynamic")
 
+    public static let lastCheckpointDefaultsKey = "QuantLab.lastCheckpointPath"
+
     public var architecture: ModelArchitectureProfile
     public var recipe: CompressionRecipe
     public var baselineAssetPath: String?
@@ -127,18 +129,31 @@ public final class QuantLabDocument: Document {
     public var evalSummary: QuantLabEvalSummary
 
     public init() {
-        let arch = ModelArchitectureProfile.qwen3_0_6B
+        let fm = FileManager.default
+        let persistedPath = UserDefaults.standard.string(forKey: Self.lastCheckpointDefaultsKey)
+        var isDir: ObjCBool = false
+        let resolvedCheckpointPath: String?
+        if let persistedPath,
+           !persistedPath.isEmpty,
+           fm.fileExists(atPath: persistedPath, isDirectory: &isDir),
+           isDir.boolValue {
+            resolvedCheckpointPath = persistedPath
+        } else {
+            resolvedCheckpointPath = Self.detectCachedQwenCheckpointPath()
+        }
+
+        let arch = resolvedCheckpointPath.flatMap { Self.readArchitecture(fromCheckpointPath: $0) }
+            ?? ModelArchitectureProfile.qwen3_0_6B
         self.architecture = arch
         self.recipe = CompressionRecipe.makePreset(.mixedFourEightBit, numLayers: arch.numLayers)
 
-        let fm = FileManager.default
         self.baselineAssetPath = fm.fileExists(atPath: Self.defaultFP16ExportPath)
             ? Self.defaultFP16ExportPath
             : nil
         self.candidateAssetPath = fm.fileExists(atPath: Self.default4BitExportPath)
             ? Self.default4BitExportPath
             : nil
-        self.hfCheckpointPath = Self.detectCachedQwenCheckpointPath()
+        self.hfCheckpointPath = resolvedCheckpointPath
         self.discoveredAssets = []
         self.evalSuiteSource = .builtIn15
         self.customEvalItems = []
@@ -165,12 +180,99 @@ public final class QuantLabDocument: Document {
         return nil
     }
 
+    public static func inferModelID(fromCheckpointPath path: String) -> String {
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        for component in url.pathComponents {
+            if component.hasPrefix("models--") {
+                let slug = String(component.dropFirst("models--".count))
+                if let separator = slug.range(of: "--") {
+                    let org = slug[..<separator.lowerBound]
+                    let repo = slug[separator.upperBound...]
+                    if !org.isEmpty && !repo.isEmpty {
+                        return "\(org)/\(repo)"
+                    }
+                }
+            }
+        }
+
+        let last = url.lastPathComponent
+        if last.count >= 8 && last.allSatisfy(\.isHexDigit) {
+            let parent = url.deletingLastPathComponent()
+            if parent.lastPathComponent == "snapshots" {
+                let grandparent = parent.deletingLastPathComponent()
+                if !grandparent.lastPathComponent.isEmpty && grandparent.lastPathComponent != "/" {
+                    return grandparent.lastPathComponent
+                }
+            }
+            if !parent.lastPathComponent.isEmpty && parent.lastPathComponent != "/" {
+                return parent.lastPathComponent
+            }
+        }
+        return last
+    }
+
+    public static func readArchitecture(fromCheckpointPath path: String) -> ModelArchitectureProfile? {
+        let configURL = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        let textConfig = (cfg["text_config"] as? [String: Any]) ?? cfg
+
+        func intValue(_ key: String) -> Int? {
+            (textConfig[key] as? NSNumber)?.intValue ?? (cfg[key] as? NSNumber)?.intValue
+        }
+
+        guard let numLayers = intValue("num_hidden_layers"),
+              let hiddenSize = intValue("hidden_size"),
+              numLayers > 0,
+              hiddenSize > 0 else {
+            return nil
+        }
+
+        let intermediateSize = intValue("intermediate_size") ?? (hiddenSize * 4)
+        let numAttentionHeads = max(1, intValue("num_attention_heads") ?? max(1, hiddenSize / 128))
+        let numKVHeads = max(1, intValue("num_key_value_heads") ?? numAttentionHeads)
+        let headDim = max(1, intValue("head_dim") ?? (hiddenSize / numAttentionHeads))
+        let vocabSize = max(1, intValue("vocab_size") ?? 32_000)
+        let maxContextLength = max(1, intValue("max_position_embeddings") ?? 8192)
+        let tieWordEmbeddings = (textConfig["tie_word_embeddings"] as? Bool)
+            ?? (cfg["tie_word_embeddings"] as? Bool)
+            ?? true
+        let archName = (cfg["architectures"] as? [String])?.first ?? "CausalLM"
+        let modelID = inferModelID(fromCheckpointPath: path)
+
+        return ModelArchitectureProfile(
+            modelID: modelID,
+            architectureName: archName,
+            hiddenSize: hiddenSize,
+            intermediateSize: intermediateSize,
+            numLayers: numLayers,
+            numAttentionHeads: numAttentionHeads,
+            numKVHeads: numKVHeads,
+            headDim: headDim,
+            vocabSize: vocabSize,
+            maxContextLength: maxContextLength,
+            tieWordEmbeddings: tieWordEmbeddings
+        )
+    }
+
     public var generatedYAML: String {
-        CoreAIOptYAMLGenerator.generateYAML(for: recipe, numLayers: architecture.numLayers)
+        CoreAIOptYAMLGenerator.generateYAML(
+            for: recipe,
+            numLayers: architecture.numLayers,
+            architectureName: architecture.architectureName,
+            modelID: architecture.modelID
+        )
     }
 
     public var memoryEstimate: RecipeMemoryEstimate {
-        RecipeMemoryEstimate.estimate(recipe: recipe, architecture: architecture)
+        RecipeMemoryEstimate.estimate(
+            recipe: recipe,
+            architecture: architecture,
+            contextLength: recipe.maxContextLength ?? 2048
+        )
     }
 
     public var activeEvalItems: [EvalQuestionItem] {
@@ -271,7 +373,12 @@ public final class QuantLabDocument: Document {
 
         let yamlText = children["recipe.yaml"]?.regularFileContents
             .flatMap { String(data: $0, encoding: .utf8) }
-            ?? CoreAIOptYAMLGenerator.generateYAML(for: payload.recipe, numLayers: payload.architecture.numLayers)
+            ?? CoreAIOptYAMLGenerator.generateYAML(
+                for: payload.recipe,
+                numLayers: payload.architecture.numLayers,
+                architectureName: payload.architecture.architectureName,
+                modelID: payload.architecture.modelID
+            )
 
         return QuantLabDocumentSnapshot(
             payload: payload,
@@ -439,6 +546,76 @@ public final class QuantLabDocument: Document {
             }
         }
         undoManager?.setActionName("Select Candidate Model")
+    }
+
+    @MainActor
+    public func setCheckpointPath(_ path: String, undoManager: UndoManager?) {
+        let oldPath = hfCheckpointPath
+        let oldArch = architecture
+        let oldRecipe = recipe
+        let oldReport = weightReport
+
+        hfCheckpointPath = path
+        if let updatedArch = Self.readArchitecture(fromCheckpointPath: path) {
+            architecture = updatedArch
+            var prunedRecipe = recipe
+            let validKeys = prunedRecipe.layerSpecs.keys.filter { $0 >= 0 && $0 < updatedArch.numLayers }
+            if validKeys.count != prunedRecipe.layerSpecs.count {
+                var nextSpecs: [Int: LayerCompressionSpec] = [:]
+                for key in validKeys {
+                    nextSpecs[key] = prunedRecipe.layerSpecs[key]
+                }
+                prunedRecipe.layerSpecs = nextSpecs
+                recipe = prunedRecipe
+            }
+        }
+        if oldPath != path {
+            weightReport = nil
+        }
+
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreCheckpointState(
+                    path: oldPath,
+                    architecture: oldArch,
+                    recipe: oldRecipe,
+                    weightReport: oldReport,
+                    undoManager: undoManager
+                )
+            }
+        }
+        undoManager?.setActionName("Select Weights Checkpoint")
+    }
+
+    @MainActor
+    private func restoreCheckpointState(
+        path: String?,
+        architecture: ModelArchitectureProfile,
+        recipe: CompressionRecipe,
+        weightReport: WeightInspectionReport?,
+        undoManager: UndoManager?
+    ) {
+        let currentPath = hfCheckpointPath
+        let currentArch = self.architecture
+        let currentRecipe = self.recipe
+        let currentReport = self.weightReport
+
+        hfCheckpointPath = path
+        self.architecture = architecture
+        self.recipe = recipe
+        self.weightReport = weightReport
+
+        undoManager?.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                target.restoreCheckpointState(
+                    path: currentPath,
+                    architecture: currentArch,
+                    recipe: currentRecipe,
+                    weightReport: currentReport,
+                    undoManager: undoManager
+                )
+            }
+        }
     }
 
     @MainActor

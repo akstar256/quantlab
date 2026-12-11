@@ -90,7 +90,7 @@ public struct CockpitStageView: View {
             Circle()
                 .fill(estimate.fitsBudget ? Color.teal : Color.orange)
                 .frame(width: 7, height: 7)
-            Text(estimate.fitsBudget ? "Fits 24 GB" : "Over Budget")
+            Text(estimate.fitsBudget ? "Fits \(estimate.memoryBudgetGB) GB" : "Over \(estimate.memoryBudgetGB) GB")
                 .font(.caption.weight(.medium))
                 .fixedSize()
         }
