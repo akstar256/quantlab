@@ -44,7 +44,7 @@ Compressing a transformer (such as `Qwen3-0.6B`, `Qwen3.5-2B`, or `Qwen3.5-4B`) 
 QuantLab's weight inspector (`inspect_weights.py`), architecture reader (`config.json` + nested `text_config` for VLMs), Metal Layer Topography, Logit Diff Arena, and `coreai-opt` YAML exporter dynamically adapt to **any transformer or hybrid architecture and layer count** supported by [`apple/coreai-models`](https://github.com/apple/coreai-models):
 - **Qwen3 & Qwen2.5** (`0.6B` – `30B+`, standard `model.layers.*` and fused QKV)
 - **Qwen3.5 / Qwen3.6 / Qwen3.8 Hybrid Gated DeltaNet** (`0.8B`, `2B`, `4B`, `9B`, `27B`, `35B-A3B` — native `linear_attn` weight inspection & fragile gate protection)
-- **Gemma 3 / 3n & Gemma 4** (`E2B`, `E4B`, `4B`, `12B` — nested `text_config` & multimodal `language_model` tensor prefixes)
+- **Gemma 3 / 3n & Gemma 4** (`E2B`, `E4B`, `4B`, `12B` — nested `text_config` & multimodal `language_model` tensor prefixes; Gemma 4 weight inspection & bundle eval are supported natively, while Gemma 4 export uses `apple/coreai-models`' standalone `models/gemma4/export.py` rather than `coreai.llm.export`)
 - **Mistral / Mixtral**, **Phi-3 / Phi-4 Mini**, **SmolLM2 / SmolLM3**, and **OLMo2** (single and sharded `model.safetensors.index.json` checkpoints)
 
 ![Supported coreai-models LLM Registry](docs/screenshots/supported%20models.png)
@@ -88,6 +88,18 @@ Benchmark variants deterministically (greedy decoding) with Apple's `Evaluations
 - **Qwen3.5-4B — `Mixed 4/8-bit (BF16)` achieves 93% (14/15) @ 25.9 tok/s (`3.69 GB`) vs. BF16 100% @ 11.2 tok/s (`7.84 GB`):**
 ![QuantLab Pareto and Evaluations Qwen3.5-4B](docs/screenshots/4c.png)
 
+#### Verified Paired Benchmarks (Apple M5 · 24 GB Unified Memory · Built-in 15 Qs · Greedy `temperature = 0.0`)
+
+| Model (BF16 Paired) | Context | BF16 Baseline | Mixed 4/8-bit (`Protect κ ≥ 3`) | Uniform 4-bit |
+| --- | --- | --- | --- | --- |
+| `Qwen/Qwen3-0.6B` | `8K` | `73% (11/15)` · `1.11 GB` · `83 tok/s` | **`80% (12/15)`** (`0 ✓→× · 1 ×→✓`) · `0.45 GB` · `187 tok/s` | `67% (10/15)` (`2 ✓→× · 1 ×→✓`) · `0.31 GB` · `152 tok/s` |
+| `Qwen/Qwen3.5-2B` | `8K` | `73% (11/15)` · `3.51 GB` · `25.7 tok/s` | **`73% (11/15)`** (`0%` flips: `0 ✓→× · 0 ×→✓`) · `1.71 GB` · `54.2 tok/s` | `73% (11/15)` (`13%` flips: `1 ✓→× · 1 ×→✓`) · `1.39 GB` · `64.4 tok/s` |
+| `Qwen/Qwen3.5-4B` | `262K` | `100% (15/15)` · `7.84 GB` · `11.2 tok/s` | **`93% (14/15)`** (`0` wrong, `1` `<think>` cap) · `3.69 GB` · `25.9 tok/s` | `87% (13/15)` (`2` `<think>` cap) · `3.22 GB` · `29.0 tok/s` |
+
+> **Key Takeaways:**
+> - **Why paired flip tracking matters:** On `Qwen3.5-2B`, aggregate accuracy makes Mixed 4/8-bit and Uniform 4-bit look identical at `73%`, yet paired analysis reveals Mixed 4/8-bit matched BF16 on all **15/15** questions (`0%` flips, `100%` Arena logit agreement) while Uniform 4-bit masked a Reasoning regression (`1 ✓→×`) behind an Arithmetic flip (`1 ×→✓`).
+> - **Why `--max-context-length` matters on 24 GB Macs:** Capping `Qwen3.5-2B` from its native `262K` context to `8K` kept peak kernel wired memory at **`2.7 GB`** (zero swap, 15-question eval in ~7s), compared to **`18.6 GB` wired memory** on uncapped `262K` `Qwen3.5-4B`.
+
 ### 4. Interactive 4-Stage Onboarding
 First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-powered interactive 4-stage introduction: **01 Quantize in Real Time**, **02 Protect the Outliers**, **03 Diff Every Token in Unified Memory**, and **04 Your Lab Is Ready** (live hardware, Xcode toolchain, `.aimodel` bundle, and `uv` environment probing).
 
@@ -106,10 +118,10 @@ First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-
   - **iOS:** Emits `kmeans_palettization_config` (LUT palettization) tailored for iOS Core AI deployment.
 - **Rigorous Paired Apple `Evaluations` Workbench (`Built-in` / `Custom` / `.jsonl`):**
   - Greedy deterministic decoding across the 15-question built-in suite, native custom test-set editor, or imported `.jsonl` datasets.
-  - Computes paired baseline-vs-candidate net delta, flip rate, regressions/improvements (`✓→×` / `×→✓`), and exact McNemar's test $p$-values, separates `<think>` token-limit truncations from wrong answers, and persists exported recipe BPW by bundle name for accurate Pareto charts across restarts.
+  - Computes paired baseline-vs-candidate net delta, flip rate, regressions/improvements (`✓→×` / `×→✓`), and exact McNemar's test $p$-values, strips multi-family reasoning tags (`<think>`, `<thought>`, `<|thought|>`) while separating token-limit truncations from wrong answers, and persists exported recipe BPW by bundle name for accurate Pareto charts across restarts.
 - **Pipelined Dual-Model Logit Diff Engine:** Loads/unloads models safely to avoid 4B+ Unified Memory OOMs, handles cross-family vocab mismatches cleanly, and takes a single-model fast path when comparing identical bundles.
 - **Real-Time Mach Unified Memory Budget Gauge:** Displays dynamic recipe or active `.aimodel` bundle memory estimates alongside live process footprint, kernel wired memory (`wire_count`), and host memory pressure (`MemoryPressureGaugeView`).
-- **One-Click `.aimodel` Export & Host AOT Compile:** Streams `uv run python -m coreai_models.llm.export` and host-targeted `xcrun coreai-build compile` directly into writable export folders with immediate subprocess-group cancellation (`SIGTERM`).
+- **One-Click `.aimodel` Export & Host AOT Compile:** Streams `RELEASE`-mode `uv run python -m coreai_models.llm.export` (omitting debug info by default for leaner bundles) and host-targeted `xcrun coreai-build compile` directly into writable export folders with `.aimodelc` fallback discovery, surfaced Python error diagnostics, and immediate subprocess-group cancellation (`SIGTERM`).
 - **Document-Based `.quantlab` Packages & Shortcuts:** Full macOS `DocumentGroup` autosave, `UndoManager`, checkpoint path persistence, and App Intents (`RunCompressionJobIntent`, `BenchmarkSummarySnippetIntent`).
 
 ---
@@ -167,10 +179,13 @@ uv run python -m coreai_models.llm.export Qwen/Qwen3-0.6B \
 # 2. Export 4-bit Dynamic Candidate (~0.31 GB)
 uv run python -m coreai_models.llm.export Qwen/Qwen3-0.6B \
   --compression 4bit_weights_8bit_kv_cache \
+  --compute-precision bfloat16 \
   --output-dir ./exports \
   --output-name qwen3_0_6b_4bit_dynamic
 ```
 
+> **Context Cap Tip:** For long-context models (`Qwen3.5`, `Gemma 3`, `Phi-4` with `128K`–`262K` native context), pass `--max-context-length 8192` (or select **8K** in QuantLab's **Context Length** picker) to dramatically cut wired GPU memory and avoid SSD swap on 16–24 GB Macs.
+>
 > **Note:** Exporting a Hugging Face model caches its `safetensors` snapshot under `~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/`, which QuantLab automatically detects and syncs to the architecture profile. You can also browse to any other local `.aimodel` folder or checkpoint inside the sidebar (QuantLab remembers your last chosen checkpoint).
 >
 > **Optional `HF_TOKEN` Note:** Public models like Qwen3/Qwen3.5 require no authentication. To export gated Hugging Face models (such as Gemma or Llama) or get higher download rate limits, run `huggingface-cli login` once to save a free Read token.
@@ -218,20 +233,20 @@ xcodebuild test \
 
 ```text
 App/
-├── App.swift                     # App lifecycle, first-launch onboarding gating, DocumentGroup, Menu commands
-├── ContentView.swift             # 3-column NavigationSplitView host + onboarding replay listener
-├── Info.plist                    # Bundle metadata & .quantlab UTType declaration
+├── App.swift                     # Lifecycle, onboarding gating, DocumentGroup, menus
+├── ContentView.swift             # 3-column NavigationSplitView + onboarding replay
+├── Info.plist                    # Bundle metadata & .quantlab UTType
 ├── Resources/
-│   └── inspect_weights.py        # Multi-architecture safetensors scanner (64-bin histograms, kurtosis, 3σ outliers, 4-bit MSE)
-├── QuantLabCore/                 # Pure Swift domain models, BPW/memory math, PairedEvalComparison, EvalDataset/JSONL, CoreAI-Opt YAML
-├── QuantLabDocument/             # .quantlab Document package persistence, HF checkpoint/architecture sync, UndoManager mutations
-├── QuantLabBridge/               # Subprocess bridges (WeightInspectorWorker, AssetDiscoveryService, CompressionExportWorker)
-├── QuantLabRuntime/              # Pipelined Core AI LogitDiffEngine, QuantEvaluationsRunner, Mach UnifiedMemoryMonitor
-├── QuantLabShaders/              # Metal shaders & MTKView wrappers (N×7 topography, KL ribbon, wired/live memory gauge)
-├── QuantLabUI/                   # Workspace views (Sidebar, Compatibility Popover, Cockpit, Inspector, Logit Diff, Pareto & Eval Sheets)
-├── QuantLabOnboarding/           # 4-stage 120fps Metal onboarding views, shader wrappers & environment probe
+│   └── inspect_weights.py        # Multi-arch safetensors scanner (kurtosis, MSE, 64-bin)
+├── QuantLabCore/                 # Domain models, BPW/memory math, McNemar, JSONL, YAML
+├── QuantLabDocument/             # .quantlab persistence, checkpoint sync, UndoManager
+├── QuantLabBridge/               # Workers for inspection, asset discovery, and export
+├── QuantLabRuntime/              # LogitDiffEngine, QuantEvaluationsRunner, MemoryMonitor
+├── QuantLabShaders/              # Metal shaders (N×7 topography, KL ribbon, RAM gauge)
+├── QuantLabUI/                   # Sidebar, Compatibility Popover, Cockpit, Pareto/Evals
+├── QuantLabOnboarding/           # 4-stage 120fps Metal onboarding & environment probe
 └── QuantLabIntents/              # App Intents & Shortcuts integration
-QuantLabTests/                    # 58 Swift Testing cases across 8 test suites
+QuantLabTests/                    # 58 Swift Testing cases across 8 suites
 ```
 
 ---
