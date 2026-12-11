@@ -101,7 +101,7 @@ Benchmark variants deterministically (greedy decoding) with Apple's `Evaluations
 > - **Why `--max-context-length` matters on 24 GB Macs:** Capping `Qwen3.5-2B` from its native `262K` context to `8K` kept peak kernel wired memory at **`2.7 GB`** (zero swap, 15-question eval in ~7s), compared to **`18.6 GB` wired memory** on uncapped `262K` `Qwen3.5-4B`.
 
 ### 4. Interactive 4-Stage Onboarding
-First-time launch replaces a cold file dialog with a bespoke `920 × 620` Metal-powered interactive 4-stage introduction: **01 Quantize in Real Time**, **02 Protect the Outliers**, **03 Diff Every Token in Unified Memory**, and **04 Your Lab Is Ready** (live hardware, Xcode toolchain, `.aimodel` bundle, and `uv` environment probing).
+First time app launch with a bespoke `920 × 620` Metal-powered interactive 4-stage onboarding.
 
 ![QuantLab Interactive Onboarding](docs/screenshots/onboarding.jpg)
 
